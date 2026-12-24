@@ -98,7 +98,8 @@ and start over. Going back only works within the current group of questions (for
 input file.
 
 **Picking specific files or clips from a list?** Space selects one, Shift+Up/Down drag-selects a range
-(like holding Shift and clicking in a file manager), `a` toggles everything, `i` inverts the selection,
+(like holding Shift and clicking in a file manager), starting from the last item you pressed Space on, or
+from the cursor if you haven't used Space yet. `a` toggles everything, `i` inverts the selection,
 and Escape goes back to the "all or pick specific ones" question.
 
 ## Output folders
@@ -143,7 +144,7 @@ to do at once instead of one at a time.
   overall bar with an ETA for the batch.
 * Ctrl+C stops the whole batch: it kills whichever file(s) are mid-encode and abandons anything still
   queued, rather than quietly working through the rest.
-* Your choice is remembered as "last used" the next time a similar batch comes up.
+* Your choice is remembered and already selected the next time a similar batch comes up.
 
 ## Convert without re-encoding
 
@@ -164,6 +165,7 @@ What happens to the streams:
 * AC-3, AAC, MP3 and other MP4-compatible audio is copied as is.
 * LPCM audio (used by some Sony models) is stored losslessly as ALAC in MP4 or FLAC in MKV.
 * A Handycam's on-screen date track (a picture subtitle) is kept when converting to MKV. MP4 cannot hold it, so you get a note; use the date burn-in below to keep the date visible in an MP4.
+* Text subtitles from an MP4 are kept when converting to MKV, saved as SRT. Converting to MP4 leaves subtitles out, and you get a note.
 * If a file holds something MP4 can't carry cleanly (for example MPEG-2 video), that file is written as MKV instead and you get a note.
 * The output file keeps the original's date, and `creation_time` is filled in when the original has none.
 
@@ -184,6 +186,8 @@ Paste a YouTube link at the first prompt instead of a file path.
    * **Yes**: the usual size / format / level questions follow, only the compressed file is kept
 
 A video that fails (private, deleted, region-locked) is skipped and the rest continue.
+
+If you already have a file with the same title, a single video is saved next to it with `_1` added. Playlists saved without compressing skip videos that are already in the folder, so you can run the same playlist again to retry the ones that failed. Pick the same videos as before, because the numbers in the file names depend on it. To get another quality, move or delete the old files first.
 
 ## Burn the recording date into the video (Handycam)
 

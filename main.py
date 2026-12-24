@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 import queue
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
@@ -104,6 +105,9 @@ VIDEO_CODECS = {
 # minimum bits per pixel per frame we want before we start shrinking resolution
 MIN_BPP = {"x264": 0.07, "nvenc": 0.09, "vp9": 0.06, "svtav1": 0.05}
 
+# the encoders refuse to start above these, which a short clip with a big target would ask for
+MAX_KBPS = {"x264": 1_000_000, "nvenc": 400_000, "vp9": 1_000_000, "svtav1": 100_000}
+
 # name -> (audio codec, min kbps, max kbps)
 AUDIO_CODECS = {
     "MP3": ("libmp3lame", 32, 320),
@@ -115,6 +119,10 @@ NULL_DEVICE = "NUL" if os.name == "nt" else "/dev/null"
 
 
 class FFmpegError(RuntimeError):
+    pass
+
+
+class Cancelled(RuntimeError):
     pass
 
 
@@ -211,6 +219,22 @@ def get_media_info(path: Path) -> dict:
         capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
     )
     return json.loads(r.stdout)
+
+
+def probe_files(files: list) -> dict:
+    """get_media_info for many files, several at once: {file: info, or None if ffprobe can't read it}."""
+    def probe(path: Path) -> dict | None:
+        try:
+            return get_media_info(path)
+        except (subprocess.CalledProcessError, ValueError):
+            return None
+
+    files = list(dict.fromkeys(files))          # drop duplicates, keep the order
+    pool = ThreadPoolExecutor(max_workers=min(8, cpu_count()))
+    try:
+        return dict(zip(files, pool.map(probe, files)))
+    finally:
+        pool.shutdown(cancel_futures=True)      # Ctrl+C: don't work through the rest of the list first
 
 
 def _is_cover(s: dict) -> bool:
@@ -394,6 +418,8 @@ def qselect_back(message: str, choices: list, back_ok: bool = True, default=None
             opts.append(questionary.Choice(str(c), c))
     if back_ok:
         opts.append(questionary.Choice("<< Back", BACK))
+    if not any(c.value == default for c in opts):       # for example a hand-edited config.json
+        default = None
     return ask(qselect(message, choices=opts, default=default))
 
 
@@ -426,7 +452,7 @@ def qcheckbox_range(message: str, labels: list, back_ok: bool = True):
     when back_ok. Returns the chosen indexes (sorted), or BACK."""
     choices = [questionary.Choice(lbl, i) for i, lbl in enumerate(labels)]
     ic = InquirerControl(choices, None, pointer=">")
-    anchor = ic.pointed_at
+    anchor = None            # where a Shift selection starts: the last Space, or the cursor if Space wasn't used
 
     def instruction():
         return ("(Space selects, Shift+Up/Down extends the selection, a = all, i = invert, "
@@ -443,8 +469,14 @@ def qcheckbox_range(message: str, labels: list, back_ok: bool = True):
     def selected_values():
         return [c.value for c in ic.get_selected_values()]
 
-    def extend_to(target: int):
-        lo, hi = sorted((anchor, target))
+    def extend(step: int):
+        nonlocal anchor
+        if anchor is None:
+            anchor = ic.pointed_at
+        target = ic.pointed_at + step
+        if 0 <= target < len(ic.choices):       # stop at the ends, wrapping around would select the whole list
+            ic.pointed_at = target
+        lo, hi = sorted((anchor, ic.pointed_at))
         for i in range(lo, hi + 1):
             v = ic.choices[i].value
             if v not in ic.selected_options:
@@ -496,13 +528,11 @@ def qcheckbox_range(message: str, labels: list, back_ok: bool = True):
 
     @bindings.add(Keys.ShiftDown, eager=True)
     def _shift_down(event):
-        ic.select_next()
-        extend_to(ic.pointed_at)
+        extend(1)
 
     @bindings.add(Keys.ShiftUp, eager=True)
     def _shift_up(event):
-        ic.select_previous()
-        extend_to(ic.pointed_at)
+        extend(-1)
 
     @bindings.add(Keys.ControlM, eager=True)
     def _enter(event):
@@ -515,21 +545,23 @@ def qcheckbox_range(message: str, labels: list, back_ok: bool = True):
 
     app = Application(layout=create_inquirer_layout(ic, get_prompt_tokens),
                       key_bindings=bindings, style=_style())
-    result = questionary.Question(app).ask()
+    result = ask(questionary.Question(app))
     return result if result is BACK else sorted(result)
 
 
-
+def to_path(text: str) -> Path:
+    """Absolute path for something typed or dragged in (ffmpeg runs in another folder, so relative ones would break)."""
+    return Path(os.path.abspath(os.path.expanduser(text)))
 
 
 def split_paths(raw: str) -> list:
     """Dragging several files into the window pastes them as one line: "a.mp4" "b.mp4" ... Split that into paths."""
     raw = raw.strip()
     one = raw.strip("\"'")
-    if not raw or Path(one).expanduser().exists() or parse_link(one):
+    if not raw or os.path.exists(os.path.expanduser(one)) or parse_link(one):
         return [one]
     parts = [a or b for a, b in re.findall(r'"([^"]+)"|(\S+)', raw)]
-    if len(parts) > 1 and any(Path(x).expanduser().exists() for x in parts):
+    if len(parts) > 1 and any(os.path.exists(os.path.expanduser(x)) for x in parts):
         return parts
     return [one]
 
@@ -651,10 +683,12 @@ class Lane:
         self.batch._advance()
 
     def fail(self, i: int, name: str, reason: str, secs: float) -> None:
-        first = reason.strip().splitlines()[-1] if reason.strip() else "failed"
+        lines = reason.strip().splitlines() or ["failed"]
+        # ffmpeg says what went wrong last, yt-dlp says it first (a tip follows)
+        text = escape(lines[0][:200]) + f"\n      [dim]{escape(YT_TIP)}[/]" if lines[-1] == YT_TIP else escape(lines[-1][:200])
         lead = f"{self.batch._num(i)}  " if self.batch.total > 1 else ""
         self.batch._print(f"[red]\u2717[/] {lead}{escape(name)}  [red]failed after {fmt_secs(secs)}[/]\n"
-                          f"      {escape(first[:200])}")
+                          f"      {text}")
         self._frac = 0.0
         self.batch._advance()
 
@@ -686,9 +720,11 @@ def choose_items(labels: list, noun: str) -> list:
 # KeyboardInterrupt only unwinds its own stack. kill_active() lets it reach every running ffmpeg immediately.
 _ACTIVE_PROCS: set = set()
 _ACTIVE_LOCK = threading.Lock()
+_CANCELLED = threading.Event()      # once set, no new ffmpeg may start (a killed 2-pass job would retry otherwise)
 
 
 def kill_active() -> None:
+    _CANCELLED.set()
     with _ACTIVE_LOCK:
         procs = list(_ACTIVE_PROCS)
     for p in procs:
@@ -702,12 +738,16 @@ def kill_active() -> None:
 def run_ffmpeg(args: list, ui: UI | None = None, duration: float | None = None, cwd=None) -> None:
     cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
            "-nostats", "-progress", "pipe:1", *map(str, args)]
+    if _CANCELLED.is_set():
+        raise Cancelled("Cancelled")
     with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as err:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, cwd=cwd,
                                 text=True, encoding="utf-8", errors="replace")
         with _ACTIVE_LOCK:
             _ACTIVE_PROCS.add(proc)
         try:
+            if _CANCELLED.is_set():          # cancelled while this one was starting, kill_active() missed it
+                proc.kill()
             for line in proc.stdout:
                 if ui and duration and line.startswith("out_time_us="):
                     us = _float(line.split("=", 1)[1])
@@ -721,6 +761,8 @@ def run_ffmpeg(args: list, ui: UI | None = None, duration: float | None = None, 
             with _ACTIVE_LOCK:
                 _ACTIVE_PROCS.discard(proc)
         if rc != 0:
+            if _CANCELLED.is_set():
+                raise Cancelled("Cancelled")
             err.seek(0)
             raise FFmpegError(err.read().strip()[-800:] or f"ffmpeg exited with code {rc}")
 
@@ -745,6 +787,12 @@ def video_enc_args(family: str, vcodec: str, level: str, kbps: int, threads: int
     return a
 
 
+def scale_filter(factor: float) -> str:
+    """Resize by `factor` to even dimensions. It works from the size of the picture that arrives (iw/ih), because
+    ffmpeg turns phone videos upright first and then width and height are swapped compared to what ffprobe says."""
+    return ":".join(["scale=" + f"w='max(2,trunc(iw*{factor!r}/2)*2)'", f"h='max(2,trunc(ih*{factor!r}/2)*2)'", "flags=lanczos"])
+
+
 def compress_video(inp: Path, dst_dir: Path, stem: str, target_mib: int, level: str, fmt: dict,
                    info: dict, saturation: float, use_2pass: bool, use_gpu: bool, fps_mode, ui: UI,
                    burn: dict | None = None, threads: int | None = None) -> Path:
@@ -767,6 +815,7 @@ def compress_video(inp: Path, dst_dir: Path, stem: str, target_mib: int, level: 
     vcodec, acodec, family = VIDEO_CODECS[fmt["name"]]
     if use_gpu and fmt["name"] == "MP4":
         vcodec, family = "h264_nvenc", "nvenc"
+    video_kbps = min(video_kbps, MAX_KBPS[family])
     two_pass = use_2pass and family != "nvenc"
 
     # ── resolution: shrink only as far as needed to keep enough bits per pixel ──
@@ -796,8 +845,7 @@ def compress_video(inp: Path, dst_dir: Path, stem: str, target_mib: int, level: 
     if out_fps != src_fps:
         post.append(f"fps={out_fps.numerator}/{out_fps.denominator}")
     if (new_w, new_h) != (w, h):
-        post.append(f"scale={new_w}:{new_h}:flags=lanczos")
-    vf_args = []
+        post.append(scale_filter(factor))
     # the date is burned in at full resolution, then scaled together with the picture
     src = ["-i", str(inp), *video_graph_args(pre, burn, post, w, h), "-map", "0:a:0?", "-dn"]
     audio_args = ["-c:a", acodec, "-b:a", f"{audio_kbps}k", "-ac", "2"] if has_audio else []
@@ -820,7 +868,7 @@ def compress_video(inp: Path, dst_dir: Path, stem: str, target_mib: int, level: 
             if two_pass and (not stats_ready or family == "svtav1"):
                 ui.stage(f"{tag} · pass 1/2")
                 try:
-                    run_ffmpeg([*src, *vf_args, *video_enc_args(family, vcodec, level, kbps, threads),
+                    run_ffmpeg([*src, *video_enc_args(family, vcodec, level, kbps, threads),
                                 "-pass", "1", "-passlogfile", log, "-an", "-f", "null", NULL_DEVICE],
                                ui, duration, cwd=td)
                     stats_ready = True
@@ -830,12 +878,12 @@ def compress_video(inp: Path, dst_dir: Path, stem: str, target_mib: int, level: 
 
             if two_pass:
                 ui.stage(f"{tag} · pass 2/2 · {kbps} kbps")
-                run_ffmpeg([*src, *vf_args, *video_enc_args(family, vcodec, level, kbps, threads),
+                run_ffmpeg([*src, *video_enc_args(family, vcodec, level, kbps, threads),
                             "-pass", "2", "-passlogfile", log, *audio_args, *mux_args, out_try],
                            ui, duration, cwd=td)
             else:
                 ui.stage(f"{tag} · {kbps} kbps")
-                run_ffmpeg([*src, *vf_args, *video_enc_args(family, vcodec, level, kbps, threads),
+                run_ffmpeg([*src, *video_enc_args(family, vcodec, level, kbps, threads),
                             *audio_args, *mux_args, out_try], ui, duration, cwd=td)
 
             size = out_try.stat().st_size
@@ -848,9 +896,10 @@ def compress_video(inp: Path, dst_dir: Path, stem: str, target_mib: int, level: 
 
             # proportional correction on the VIDEO part only (audio + overhead are ~fixed)
             video_bytes = max(size - audio_bytes, 1)
-            kbps = int(kbps * (target_bytes * 0.975 - audio_bytes) / video_bytes)
-            if kbps < 30:
+            new_kbps = min(int(kbps * (target_bytes * 0.975 - audio_bytes) / video_bytes), MAX_KBPS[family])
+            if new_kbps < 30 or new_kbps == kbps or attempt == max_tries:
                 break
+            kbps = new_kbps
             ui.note(f"[dim]  {ui.name}: {tag}: {size / 1_048_576:.2f} MiB ({size / target_bytes:.0%} of target), "
                     f"trying again at {kbps} kbps[/dim]")
 
@@ -887,11 +936,13 @@ def compress_audio(inp: Path, dst_dir: Path, stem: str, target_mib: int, level: 
     kbps = max(lo, min(hi, kbps))
 
     mux = ["-movflags", "+faststart"] if fmt["ext"] == ".m4a" else []
+    # libopus refuses the 5.1(side) layout that AC-3 uses, so let ffmpeg rename it to a layout it knows
+    af = ["-af", "aformat=channel_layouts=mono|stereo|3.0|quad|5.0|5.1|6.1|7.1"] if codec == "libopus" else []
     with tempfile.TemporaryDirectory(dir=dst_dir, prefix=".tmp_compress_") as td:
         out_try = Path(td) / f"out{fmt['ext']}"
         for attempt in range(1, 4):
             ui.stage(f"Encoding · {kbps} kbps")
-            run_ffmpeg(["-i", str(inp), "-map", "0:a:0", "-vn", "-sn", "-c:a", codec,
+            run_ffmpeg(["-i", str(inp), "-map", "0:a:0", "-vn", "-sn", *af, "-c:a", codec,
                         "-b:a", f"{kbps}k", *mux, out_try], ui, duration)
             size = out_try.stat().st_size
             if size <= target_bytes:
@@ -901,6 +952,8 @@ def compress_audio(inp: Path, dst_dir: Path, stem: str, target_mib: int, level: 
                 ui.note(f"[yellow]Smallest possible is {size / 1_048_576:.2f} MiB - can't reach {target_mib} MiB[/yellow]")
                 break
             kbps = new_kbps
+        else:
+            ui.note(f"[yellow]Could not get under {target_mib} MiB (best: {size / 1_048_576:.2f} MiB)[/yellow]")
         dst = unique_path(dst_dir, stem, fmt["ext"])
         os.replace(out_try, dst)
         return dst
@@ -934,7 +987,7 @@ def compress_image(inp: Path, dst_dir: Path, stem: str, target_mib: int, level: 
         nw, nh = max(2, int(w * scale) // 2 * 2), max(2, int(h * scale) // 2 * 2)
         vf = []
         if (nw, nh) != (w, h):
-            vf.append(f"scale={nw}:{nh}:flags=lanczos")
+            vf.append(scale_filter(scale))
         if saturation != 100:
             vf.append(f"eq=saturation={saturation / 100:.2f}")
         run_ffmpeg(["-i", str(inp), "-map", "0:v:0", "-frames:v", "1",
@@ -989,17 +1042,18 @@ def compress_image(inp: Path, dst_dir: Path, stem: str, target_mib: int, level: 
 # LOSSLESS CONVERT (no re-encoding)
 # ──────────────────────────────────────────────────────────────────────────────
 
-def stream_hash(path: Path, kind: str, index: int, tmp: Path, ui: UI, duration: float) -> str:
-    """MD5 of the fully decoded video/audio stream, independent of container, timestamps and packet layout."""
-    out = tmp / f"hash_{kind}{index}.txt"
-    if kind == "v":
-        args = ["-i", str(path), "-map", f"0:v:{index}", "-an", "-sn", "-dn",
-                "-c:v", "rawvideo", "-fps_mode", "passthrough"]
-    else:
-        args = ["-i", str(path), "-map", f"0:a:{index}", "-vn", "-sn", "-dn",
-                "-af", "aformat=sample_fmts=s32", "-c:a", "pcm_s32le"]
-    run_ffmpeg([*args, "-f", "hash", "-hash", "md5", out], ui, duration)
-    return out.read_text().strip()
+def stream_hashes(path: Path, n_audio: int, tmp: Path, ui: UI, duration: float) -> list:
+    """Hashes of the fully decoded video stream and the first `n_audio` audio streams, independent of container,
+    timestamps and packet layout. The file is read once for all of them. murmur3 (128 bit) because the raw video
+    is gigabytes and a slow hash like MD5 takes longer than decoding it."""
+    outs = [tmp / f"hash_{k}.txt" for k in range(1 + n_audio)]
+    tail = ["-f", "hash", "-hash", "murmur3"]
+    # skip_manual: MP4 marks a few padding samples at the end of the audio and MKV doesn't, so decode them in both
+    args = ["-flags2", "+skip_manual", "-i", str(path), "-map", "0:v:0", "-c:v", "rawvideo", "-fps_mode", "passthrough", *tail, outs[0]]
+    for k in range(n_audio):
+        args += ["-map", f"0:a:{k}", "-af", "aformat=sample_fmts=s32", "-c:a", "pcm_s32le", *tail, outs[k + 1]]
+    run_ffmpeg(args, ui, duration)
+    return [o.read_text().strip() for o in outs]
 
 
 def convert_lossless(inp: Path, dst_dir: Path, stem: str, info: dict, container: str,
@@ -1024,8 +1078,15 @@ def convert_lossless(inp: Path, dst_dir: Path, stem: str, info: dict, container:
     ext = ".mp4" if container == "mp4" else ".mkv"
 
     subs = [s for s in info.get("streams", []) if s.get("codec_type") == "subtitle"]
-    sub_args = ["-map", "0:s?", "-c:s", "copy"] if container == "mkv" and subs else []
-    if subs and container == "mp4":
+    sub_args = []
+    if container == "mkv" and subs:
+        sub_args = ["-map", "0:s?", "-c:s", "copy"]
+        for k, sub in enumerate(subs):
+            if sub.get("codec_name") == "mov_text":         # MP4's own text subtitles, MKV wants them as SRT
+                sub_args += [f"-c:s:{k}", "srt"]
+    elif any(sub.get("codec_name") != "hdmv_pgs_subtitle" for sub in subs):
+        ui.once("subs", "[dim]Note: subtitles are left out of the MP4, convert to MKV to keep them[/dim]")
+    elif subs:
         ui.once("pgs", "[dim]Note: the camera's on-screen date track can't go into MP4, use the date burn-in option to keep the date visible[/dim]")
 
     st = inp.stat()
@@ -1041,14 +1102,15 @@ def convert_lossless(inp: Path, dst_dir: Path, stem: str, info: dict, container:
                     "-c:v", "copy", *a_args, *extra, out_try], ui, duration)
 
         if verify:
-            ui.stage("Verifying video")
-            if stream_hash(inp, "v", 0, td, ui, duration) != stream_hash(out_try, "v", 0, td, ui, duration):
-                raise RuntimeError("Verification failed: the converted video differs from the original (original is untouched)")
-            if not lossy_audio:
-                for i in range(len(audios)):
-                    ui.stage(f"Verifying audio {i + 1}/{len(audios)}")
-                    if stream_hash(inp, "a", i, td, ui, duration) != stream_hash(out_try, "a", i, td, ui, duration):
-                        raise RuntimeError(f"Verification failed: audio track {i + 1} differs from the original (original is untouched)")
+            n_audio = 0 if lossy_audio else len(audios)
+            ui.stage("Verifying: reading the original")
+            before = stream_hashes(inp, n_audio, td, ui, duration)
+            ui.stage("Verifying: reading the result")
+            after = stream_hashes(out_try, n_audio, td, ui, duration)
+            for k, (a, b) in enumerate(zip(before, after)):
+                if a != b:
+                    what = f"audio track {k}" if k else "the converted video"
+                    raise RuntimeError(f"Verification failed: {what} differs from the original (original is untouched)")
             ui.tag("verified identical" if not lossy_audio else "video verified, audio converted by choice")
 
         dst = unique_path(dst_dir, stem, ext)
@@ -1160,7 +1222,7 @@ def parse_mdpm(data: bytes):
     if data[:4] != b"MDPM":
         return None
     tags = {}
-    for k in range(data[4]):
+    for k in range(data[4] if len(data) > 4 else 0):
         e = data[5 + 5 * k: 10 + 5 * k]
         if len(e) < 5:
             break
@@ -1177,63 +1239,63 @@ def parse_mdpm(data: bytes):
     return dt, model
 
 
-def _ts_payloads(f, pid: int):
-    """Payload of every transport stream packet for one PID (handles 188 and 192 byte packets)."""
+def _pes_pts(b: bytes) -> int:
+    return (((b[0] >> 1) & 7) << 30) | (b[1] << 22) | ((b[2] >> 1) << 15) | (b[3] << 7) | (b[4] >> 1)
+
+
+def _picture_starts(f, pid: int, want: int = 1024):
+    """(pts, first `want` or so bytes) of every timestamped picture in one PID of a transport stream (188 and 192
+    byte packets). Only the packets at the start of a picture are looked at one by one, the rest is skipped."""
     head = f.read(400)
     f.seek(0)
     size = 192 if head[4:5] == b"G" and head[196:197] == b"G" else 188
     skip = size - 188
+    # second header byte -> 1 if that packet starts a picture and the high PID bits match
+    is_start = bytes((b & 0x5F) == (0x40 | pid >> 8) for b in range(256))
+    pts, buf = None, bytearray()                # pts is None while there is no picture to collect
     while True:
         chunk = f.read(size * 2048)
-        if not chunk:
-            return
-        for i in range(0, len(chunk) - size + 1, size):
-            p = chunk[i + skip:i + size]
-            if p[0] != 0x47 or (((p[1] & 0x1F) << 8) | p[2]) != pid:
+        n = len(chunk) // size
+        if not n:
+            break
+        starts = chunk[skip + 1:n * size:size].translate(is_start)
+        k = -1
+        while True:
+            k = k + 1 if pts is not None else starts.find(1, k + 1)
+            if k < 0 or k >= n:
+                break
+            p = chunk[k * size + skip:(k + 1) * size]
+            if p[0] != 0x47 or (((p[1] & 0x1F) << 8) | p[2]) != pid or not p[3] & 0x10:
                 continue
-            afc = (p[3] >> 4) & 3
-            if not afc & 1:
-                continue
-            yield bool(p[1] & 0x40), p[(5 + p[4]) if afc & 2 else 4:]
-
-
-def _pes_pts(b: bytes) -> int:
-    return (((b[0] >> 1) & 7) << 30) | (b[1] << 22) | ((b[2] >> 1) << 15) | (b[3] << 7) | (b[4] >> 1)
+            payload = p[(5 + p[4]) if p[3] & 0x20 else 4:]
+            if p[1] & 0x40:
+                if pts is not None:
+                    yield pts, buf
+                pts, buf = None, bytearray()
+                if payload[:3] != b"\x00\x00\x01" or len(payload) < 15 or not payload[7] & 0x80:
+                    continue
+                pts = _pes_pts(payload[9:14])
+                payload = payload[9 + payload[8]:]
+            buf += payload
+            if len(buf) >= want:
+                yield pts, buf
+                pts = None
+    if pts is not None:
+        yield pts, buf
 
 
 def read_mdpm(path: Path, pid: int, start_time: float, max_hits: int = 12) -> tuple:
     """First few MDPM stamps as ([(seconds from the start of the file, datetime)], camera model)."""
     samples, model = [], None
-    buf, pts = bytearray(), None
-
-    def flush():
-        nonlocal model
-        if pts is None or not buf:
-            return
-        i = buf.find(MDPM_UUID)
-        if i >= 0:
-            r = parse_mdpm(bytes(buf[i + 16:i + 16 + 200]))
+    with open(path, "rb") as f:
+        for pts, buf in _picture_starts(f, pid):        # the stamp sits in the first bytes of each picture
+            i = buf.find(MDPM_UUID)
+            r = parse_mdpm(bytes(buf[i + 16:i + 16 + 200])) if i >= 0 else None
             if r:
                 samples.append((pts / 90000 - start_time, r[0]))
                 model = model or r[1]
-
-    with open(path, "rb") as f:
-        for pusi, payload in _ts_payloads(f, pid):
-            if pusi:
-                flush()
-                buf.clear()
-                pts = None
-                if payload[:3] != b"\x00\x00\x01" or len(payload) < 15:
-                    continue
-                if payload[7] & 0x80:
-                    pts = _pes_pts(payload[9:14])
-                payload = payload[9 + payload[8]:]
-            if len(buf) < 1024:             # the stamp sits in the first bytes of each picture
-                buf += payload
-            if len(samples) >= max_hits:
-                break
-        else:
-            flush()
+                if len(samples) >= max_hits:
+                    break
     return samples, model
 
 
@@ -1313,7 +1375,7 @@ def datecode_filters(burn: dict, w: int, h: int) -> list:
     segs = date_segments(burn["offset"], burn["duration"])
     date = []
     for a, b, wall in segs:
-        when = "" if len(segs) == 1 else f":enable='between(t,{a:.3f},{b if b is not None else 1e9:.3f})'"
+        when = "" if len(segs) == 1 else f":enable='gte(t,{a:.3f})*lt(t,{b if b is not None else 1e9:.3f})'"
         date += [piece(f"{wall.year}", DC_X_DATE["year"], DC_DATE_TOP, when),
                  piece("-", DC_X_DATE["dash2"], DC_DATE_TOP + DC_DASH_DROP, when),
                  piece(f"{wall.month}", DC_X_DATE["month"], DC_DATE_TOP, when),
@@ -1586,9 +1648,12 @@ def _ydl_base() -> dict:
     return opts
 
 
+YT_TIP = '(YouTube changes often - try: pip install -U "yt-dlp[default]")'
+
+
 def _clean_err(e: Exception) -> str:
-    msg = str(e).replace("ERROR: ", "").strip()
-    return msg[-500:] + "\n(YouTube changes often - try: pip install -U \"yt-dlp[default]\")"
+    msg = re.sub(r"\x1b\[[0-9;]*m", "", str(e))           # yt-dlp colors its messages
+    return msg.replace("ERROR: ", "").strip()[:500] + "\n" + YT_TIP
 
 
 def fetch_info(url: str, *, playlist: bool = False) -> dict:
@@ -1656,7 +1721,8 @@ def download_one(url: str, dest_dir: Path, prefix: str, plan: dict, ui: UI, labe
         "merge_output_format": "mkv" if plan["compress"] else "mp4",
     }
     if plan["audio_only"] and not plan["compress"]:
-        opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a", "preferredquality": "192"}]
+        opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a",
+                                   "preferredquality": str(plan["abr"] or 192)}]
 
     try:
         with yt.YoutubeDL(opts) as ydl:
@@ -2059,14 +2125,14 @@ def ask_parallel(n: int, job: str, plan: dict | None, config: dict) -> int:
     if suggested < 2:
         return 1
     noun = "downloads" if plan else "files"
-    saved = config.get("parallel", 1)
+    saved = _int(config.get("parallel"), 1)
     choices = [questionary.Choice("One at a time", 1),
               questionary.Choice(f"{suggested} at a time  (suggested for this computer)", suggested)]
-    if saved not in (1, suggested) and saved <= n:
+    if saved not in (1, suggested) and 1 < saved <= n:
         choices.append(questionary.Choice(f"{saved} at a time  (last used)", saved))
     choices.append(questionary.Choice("Custom...", "custom"))
     workers = ask(qselect(f"Process how many {noun} at once?", choices=choices,
-                          default=saved if saved in (1, suggested) else 1))
+                          default=saved if any(c.value == saved for c in choices) else 1))
     if workers == "custom":
         cap = min(n, 16)
         workers = int(ask(qtext(f"How many at once? (1-{cap})", default=str(min(suggested, cap)),
@@ -2081,7 +2147,7 @@ def ask_parallel(n: int, job: str, plan: dict | None, config: dict) -> int:
 
 def run_job(config: dict) -> None:
     """One full job: pick the input (file, folder or link), choose what to do, process. Settings live in `config`."""
-    out_folder = Path(config.get("output_folder") or DEFAULT_OUTPUT_FOLDER)
+    out_folder = to_path(str(config.get("output_folder") or DEFAULT_OUTPUT_FOLDER))
     plan = info = folder_name = root = None
     local, clips, infos = [], {}, {}
 
@@ -2096,7 +2162,7 @@ def run_job(config: dict) -> None:
         if not raw:
             new = ask(qtext("New output folder (Enter = keep current)", default="")).strip().strip("\"'")
             if new:
-                p = Path(new).expanduser().resolve()
+                p = to_path(new)
                 try:
                     p.mkdir(parents=True, exist_ok=True)
                 except OSError as e:
@@ -2117,8 +2183,8 @@ def run_job(config: dict) -> None:
             break
 
         if len(parts) > 1:                          # several files (or folders) dragged in together
-            dropped = [Path(x).expanduser() for x in parts]
-            gone = [d.name or str(d) for d in dropped if not d.exists()]
+            dropped = [to_path(x) for x in parts]
+            gone = [d.name or str(d) for d in dropped if not os.path.exists(d)]
             if gone:
                 console.print(f"[red]Not found:[/red] {escape(', '.join(gone[:5]))}{'...' if len(gone) > 5 else ''}")
                 continue
@@ -2127,13 +2193,8 @@ def run_job(config: dict) -> None:
                 files += collect_videos(d, out_folder) if d.is_dir() else [d]
             kept, skipped = [], []
             with console.status("[bold green]Reading files..."):
-                for f in dict.fromkeys(files):      # drop duplicates, keep the order
-                    try:
-                        i_ = get_media_info(f)
-                    except (subprocess.CalledProcessError, ValueError):
-                        skipped.append(f.name)
-                        continue
-                    if detect_type(i_) == "video":
+                for f, i_ in probe_files(files).items():
+                    if i_ and detect_type(i_) == "video":
                         kept.append(f)
                         infos[f] = i_
                     else:
@@ -2153,8 +2214,8 @@ def run_job(config: dict) -> None:
             kv("Found", f"{len(kept)} video file(s), {fmt_bytes(sum(f.stat().st_size for f in kept))}")
             break
 
-        path = Path(raw).expanduser()
-        if path.is_dir():
+        path = to_path(raw)
+        if os.path.isdir(path):
             stream = find_avchd_stream(path)        # a camcorder card or a copy of it
             with console.status("[bold green]Scanning folder..."):
                 if stream:
@@ -2172,7 +2233,7 @@ def run_job(config: dict) -> None:
             kv("Found", f"{'[bold]AVCHD recording[/], ' if stream else ''}{len(found)} video file(s), "
                         f"{fmt_bytes(sum(f.stat().st_size for f in found))}")
             break
-        if not path.is_file():
+        if not os.path.isfile(path):
             console.print("[red]File or folder not found, try again[/red]")
             continue
         try:
@@ -2194,11 +2255,10 @@ def run_job(config: dict) -> None:
     is_mts = plan is None and bool(local) and all(f.suffix.lower() in MTS_EXTS for f in local)
     if is_mts:
         with console.status("[bold green]Reading recording dates..."):
-            for f in local:
-                try:
-                    infos[f] = infos.get(f) or (info if (len(local) == 1 and info) else get_media_info(f))
-                except (subprocess.CalledProcessError, ValueError):
-                    pass            # reported later like any unreadable file
+            if len(local) == 1 and info:
+                infos[local[0]] = info
+            probed = probe_files([f for f in local if f not in infos])
+            infos.update({f: i_ for f, i_ in probed.items() if i_})     # unreadable files are reported later
             clips = scan_clips([f for f in local if f in infos], infos)
     if plan is None and len(local) > 1:
         labels = [_label_clip(f, clips, root) if is_mts else f"{f.relative_to(root) if root else f.name}   "
@@ -2291,7 +2351,7 @@ def run_job(config: dict) -> None:
 
     results, failures = [], []
     results_lock = threading.Lock()
-    tmp_root = Path(tempfile.mkdtemp(dir=dest, prefix=".tmp_download_")) if plan and opts else None
+    tmp_root = Path(tempfile.mkdtemp(dir=dest, prefix=".tmp_download_")) if plan and (opts or len(items) == 1) else None
     t0 = time.perf_counter()
     progress = Progress(
         SpinnerColumn("dots12"),
@@ -2307,7 +2367,10 @@ def run_job(config: dict) -> None:
             if plan:
                 prefix = f"{i:02d} - " if len(items) > 1 else ""
                 path = download_one(item["url"], tmp_root or dest, prefix, plan, lane, lane.name)
-                if opts is None:
+                if opts is None and tmp_root:       # another video with the same title may already be there
+                    dst = unique_path(dest, path.stem, path.suffix)
+                    os.replace(path, dst)
+                elif opts is None:                  # playlists skip videos that an earlier run already saved
                     dst = path
                 else:
                     src_size = path.stat().st_size
@@ -2333,10 +2396,10 @@ def run_job(config: dict) -> None:
             with results_lock:
                 failures.append(item["title"])
             lane.fail(i, item["title"], "Can't read this file (corrupt or not a video)", time.perf_counter() - t_file)
-        except (RuntimeError, OSError, ValueError) as e:
+        except Exception as e:          # whatever it is, one bad file must not take the rest of the batch with it
             with results_lock:
                 failures.append(item["title"])
-            lane.fail(i, item["title"], str(e), time.perf_counter() - t_file)
+            lane.fail(i, item["title"], str(e) or type(e).__name__, time.perf_counter() - t_file)
 
     try:
         with progress:
