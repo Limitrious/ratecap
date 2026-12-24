@@ -102,7 +102,7 @@ class Lane:
 
     def skipped(self, i: int, name: str, reason: str) -> None:
         lead = f"{self.batch._num(i)}  " if self.batch.total > 1 else ""
-        self.batch._print(f"[cyan]-[/] {lead}{escape(name)}  [cyan]skipped[/]  [dim]{escape(reason)}[/]")
+        self.batch._print(f"[accent]-[/] {lead}{escape(name)}  [accent]skipped[/]  [dim]{escape(reason)}[/]")
         self._frac = 0.0
         self.batch._advance()
 

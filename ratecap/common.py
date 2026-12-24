@@ -10,8 +10,15 @@ import threading
 from pathlib import Path
 
 from rich.console import Console
+from rich.theme import Theme
 
-console = Console()
+ACCENT, GOOD = "#00d7ff", "#5fd75f"        # the same two colors in the menus and in everything printed
+# highlight=False: rich would otherwise color every number, path and quoted word it finds, also inside file names
+console = Console(highlight=False, emoji=False, theme=Theme({
+    "accent": ACCENT, "accent.bold": f"bold {ACCENT}", "accent.dim": f"dim {ACCENT}",
+    "bar.complete": ACCENT, "bar.finished": GOOD, "bar.pulse": ACCENT, "progress.percentage": ACCENT,
+    "progress.elapsed": "dim", "progress.remaining": "dim", "progress.spinner": ACCENT, "status.spinner": ACCENT,
+}))
 
 BASE_DIR = Path(__file__).resolve().parent.parent       # where main.py is
 CONFIG_FILE = BASE_DIR / "config.json"

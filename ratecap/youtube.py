@@ -240,7 +240,7 @@ def youtube_flow(link: dict) -> dict | None:
     # ── playlist check ───────────────────────────────────────────────────────
     if link["list_id"]:
         try:
-            with console.status("[bold green]Reading playlist..."):
+            with console.status("[accent.bold]Reading playlist..."):
                 pl = fetch_info(url, playlist=True)
             items = [e for e in (pl.get("entries") or []) if e and e.get("id")]
         except DownloadFailed as e:
@@ -286,7 +286,7 @@ def youtube_flow(link: dict) -> dict | None:
     heights, duration = [], None
     if entries is None:
         try:
-            with console.status("[bold green]Reading video info..."):
+            with console.status("[accent.bold]Reading video info..."):
                 info = fetch_info(url)
         except DownloadFailed as e:
             console.print(f"[red]Can't read that video:[/red] {escape(str(e))}")

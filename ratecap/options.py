@@ -283,7 +283,7 @@ def ask_options(kind: str, has_audio: bool, config: dict) -> dict:
         elif stage == "encoder":
             gpus = []
             if video and ans["fmt"].get("gpu"):
-                with console.status("[bold green]Checking for GPU encoders..."):
+                with console.status("[accent.bold]Checking for GPU encoders..."):
                     gpus = gpu_encoders(ans["fmt"]["gpu"])
             if not gpus:
                 ans["encoder"] = "cpu"

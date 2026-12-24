@@ -137,7 +137,7 @@ def read_source(parts: list, out_folder: Path, kind: str | None = None, quiet: b
     if len(paths) == 1:                             # one folder
         path = paths[0]
         stream = find_avchd_stream(path)            # a camcorder card or a copy of it
-        with console.status("[bold green]Scanning folder..."):
+        with console.status("[accent.bold]Scanning folder..."):
             if stream:
                 found = {"video": sorted((p for p in stream.iterdir() if p.suffix.lower() in MTS_EXTS),
                                          key=lambda p: p.name.lower())}
@@ -162,7 +162,7 @@ def read_source(parts: list, out_folder: Path, kind: str | None = None, quiet: b
     found = {}
     for p in paths:
         files += [f for fs in collect_media(p, out_folder).values() for f in fs] if p.is_dir() else [p]
-    with console.status("[bold green]Reading files..."):
+    with console.status("[accent.bold]Reading files..."):
         for f, i_ in probe_files(files).items():
             k = detect_type(i_) if i_ else "unknown"
             if k == "unknown":
@@ -235,7 +235,7 @@ def ask_source(config: dict, given: list | None = None) -> Source:
 def read_dates(src: Source) -> None:
     """Handycam clips: read their recording dates, for the pick list and the burn-in."""
     if src.is_mts:
-        with console.status("[bold green]Reading recording dates..."):
+        with console.status("[accent.bold]Reading recording dates..."):
             probed = probe_files([f for f in src.local if f not in src.infos])
             src.infos.update({f: i_ for f, i_ in probed.items() if i_})     # unreadable files are reported later
             src.clips = scan_clips([f for f in src.local if f in src.infos], src.infos)
@@ -515,7 +515,7 @@ def process(job: Job) -> tuple:
     # ── Result ───────────────────────────────────────────────────────────────
     color = "green" if not failures else "yellow"
     kv("Finished", f"[{color}]{len(results)} of {len(items)} file(s)[/] in {fmt_secs(time.perf_counter() - t0)}"
-                   + (f"   [cyan]{len(skipped)} skipped[/]" if skipped else "")
+                   + (f"   [accent]{len(skipped)} skipped[/]" if skipped else "")
                    + (f"   [red]{len(failures)} failed[/]" if failures else ""))
     if results:
         kv("Total size", fmt_bytes(sum(r.stat().st_size for r in results if r.exists())))
@@ -602,7 +602,7 @@ def print_banner() -> None:
             "    [dim]\u251c\u2500\u2500\u2500[/]PLAYLIST\n"
             "    [dim]\u2514\u2500\u2500\u2500[/]STREAM")
     grid = Table.grid(padding=(0, 2))
-    grid.add_column(style="bold cyan", no_wrap=True)
+    grid.add_column(style="accent.bold", no_wrap=True)
     grid.add_column()
     grid.add_row("Single file", "drag in a video, photo or audio file")
     grid.add_row("Bulk", "drag in a folder or several files (all or pick)")
@@ -612,10 +612,10 @@ def print_banner() -> None:
     grid.add_row("", "It must contain this folder tree:")
     grid.add_row("", tree)
     console.print(Panel(
-        Group("[bold cyan]RATECAP[/]",
+        Group("[accent.bold]RATECAP[/]",
               "[dim]compress | convert | YouTube | AVCHD date burn-in | bulk[/]",
               "", grid),
-        border_style="cyan", padding=(0, 2), expand=False))
+        border_style="accent", padding=(0, 2), expand=False))
 
 
 def interactive(given: list | None = None) -> None:

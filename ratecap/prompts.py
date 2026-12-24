@@ -9,7 +9,7 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 from questionary.prompts.common import InquirerControl, create_inquirer_layout
 
-from .common import console
+from .common import ACCENT, GOOD, console
 
 def ask(question):
     """questionary returns None on Ctrl+C - turn that into a real KeyboardInterrupt."""
@@ -26,10 +26,12 @@ def _style():
     global _QSTYLE
     if _QSTYLE is None:
         _QSTYLE = questionary.Style([
-            ("qmark", "fg:#00d7ff bold"), ("question", "bold"), ("answer", "fg:#00d7ff bold"),
-            ("pointer", "fg:#00d7ff bold"), ("highlighted", "fg:#00d7ff bold"), ("selected", "fg:#5fd75f"),
+            ("qmark", f"fg:{ACCENT} bold"), ("question", "bold"), ("answer", f"fg:{ACCENT} bold"),
+            ("pointer", f"fg:{ACCENT} bold"), ("highlighted", f"fg:{ACCENT} bold"), ("selected", f"noreverse fg:{GOOD}"),
             ("separator", "fg:#6c6c6c"), ("instruction", "fg:#808080"), ("text", ""),
             ("disabled", "fg:#858585 italic"),
+            ("completion-menu", "bg:#303030 #d0d0d0"),
+            ("completion-menu.completion.current", f"noreverse bg:{ACCENT} #000000"),
         ])
     return _QSTYLE
 
@@ -37,7 +39,12 @@ def _style():
 def qselect(*a, **k):
     k.setdefault("style", _style())
     k.setdefault("pointer", ">")
-    return questionary.select(*a, **k)
+    question = questionary.select(*a, **k)
+    # questionary marks the default choice as "selected" and leaves it colored when the pointer moves away
+    for control in question.application.layout.find_all_controls():
+        if isinstance(control, InquirerControl):
+            control.selected_options = []
+    return question
 
 
 def qtext(*a, **k):
@@ -99,12 +106,24 @@ def qtext_back(message: str, default: str = "", validate=None, back_ok: bool = T
     return raw if raw.strip() else default
 
 
+class _PickList(InquirerControl):
+    """A checkbox list where the line under the pointer is highlighted even when it is ticked."""
+
+    def _get_choice_tokens(self):
+        here, out = False, []
+        for style, text, *rest in super()._get_choice_tokens():
+            here = style == "class:pointer" or here and text != "\n"
+            ticked_title = here and style == "class:selected" and not text.startswith("\u25cf")
+            out.append(("class:highlighted" if ticked_title else style, text, *rest))
+        return out
+
+
 def qcheckbox_range(message: str, labels: list, back_ok: bool = True):
     """Like qcheckbox, with two extras: Shift+Down/Shift+Up drag-selects a range from the last place Space
     was pressed (like Shift-click in a file manager), and Escape returns BACK instead of the selection,
     when back_ok. Returns the chosen indexes (sorted), or BACK."""
     choices = [questionary.Choice(lbl, i) for i, lbl in enumerate(labels)]
-    ic = InquirerControl(choices, None, pointer=">")
+    ic = _PickList(choices, None, pointer=">")
     anchor = None            # where a Shift selection starts: the last Space, or the cursor if Space wasn't used
 
     def instruction():
@@ -204,7 +223,7 @@ def qcheckbox_range(message: str, labels: list, back_ok: bool = True):
 
 def section(title: str) -> None:
     console.print()
-    console.rule(f"[bold cyan]{title}[/]", style="dim cyan", align="left")
+    console.rule(f"[accent.bold]{title}[/]", style="accent.dim", align="left")
 
 
 def kv(label: str, value: str) -> None:
