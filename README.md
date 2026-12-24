@@ -4,24 +4,30 @@ A simple, offline, FFmpeg-based tool with a console interface. Fit video, audio 
 
 ## Features
 
-* Compress video, audio and images to a target file size (quick presets or custom)
+* Compress video, audio and images to a target file size, from a few KB up
+* Presets, your own saved presets, and "Same as last time", so most jobs take two or three menus
+* Trim a video or audio file before compressing it
+* Small files never grow: files that already fit are skipped, and re-encoding never aims above the original size
+* HDR videos are converted to normal color, so they look right everywhere
 * Lossless converter: re-wrap video into MP4 or MKV with no re-encoding, with optional verification
 * YouTube download: video or audio, quality choice, optional compress right after
 * Playlists: download all videos or pick specific ones
-* Bulk mode: drag in a folder or several files and process them all, or pick specific ones
+* Bulk mode for videos, photos and audio: drag in a folder or several files and process them all, or pick specific ones
 * Parallel processing: do several files at once on bulk jobs, with a CPU-aware suggestion
 * Any question can be undone: go back to the previous one instead of restarting the program
 * Range-select in pick lists: Shift+Up/Down selects everything the cursor passes over
 * Sony Handycam (AVCHD) support: lossless convert, compress, and burn in the recording date and time in the camera's own style
 * A compact technical summary of the file you drag in (codec, resolution, frame rate, bitrate, audio, size)
 * Optional 2-pass encoding (CPU only, higher accuracy)
-* Optional GPU encoding (NVENC, MP4 only, faster but less precise)
+* Optional GPU encoding for H.264, HEVC and AV1 on NVIDIA, AMD and Intel (faster but less precise)
+* When it's done: open the folder, copy the file to paste it into a chat, or retry the ones that failed
+* Drop files on the script's icon, use "Send to", or run it as a command without any questions
 * Frame rate control: keep original, a fixed rate (60, 59.94, 50, 30, 29.97, 25, 24, 23.976) or adaptive
 * Compression levels: fastest / fast / normal / maximum
 * Saturation adjustment (0-200%) for video and images
 * Per-file progress with the time each file took and its size before and after, plus an overall bar with ETA in bulk jobs
 * Output is always at or under the target size
-* Remembers: output folder, 2-pass, GPU and your last convert settings
+* Remembers: output folder and your last settings
 * Never overwrites files (adds _1, _2, ... when needed) and never touches the originals
 * 100% local, no internet needed except for YouTube downloads
 
@@ -73,7 +79,7 @@ Run it and drag something into the window at the first prompt.
 | Drag in | What you can do |
 | --- | --- |
 | A video, audio file or image | Compress it to a target size, or convert a video without re-encoding |
-| A folder of videos, or several files selected together | The same, in bulk: all files or only the ones you pick |
+| A folder, or several files selected together | The same, in bulk: all files or only the ones you pick. If there are videos, photos and audio in it, you choose which kind |
 | A YouTube link | Download video or audio, optionally compress it. Playlists: all videos or only the ones you pick |
 | The AVCHD folder from a Handycam | Lossless convert, compress, or burn in the recording date and time |
 
@@ -102,6 +108,23 @@ input file.
 from the cursor if you haven't used Space yet. `a` toggles everything, `i` inverts the selection,
 and Escape goes back to the "all or pick specific ones" question.
 
+### Other ways to start it
+
+* **Drop files on `main.py`** in Explorer. ratecap opens with them already picked.
+* **Right-click > Send to > ratecap** (Windows). Run `python main.py --add-to-send-to` once to add it. To remove it, type `shell:sendto` in Explorer's address bar and delete the shortcut. If you move the ratecap folder, run the command again.
+* **As a command**, without any questions:
+
+  ```bash
+  python main.py clip.mp4 --size 25
+  python main.py clip.mp4 --size 10 --start 0:15 --end 0:45 --saturation 130
+  python main.py photos/ --kind image --size 500KB --format webp --jobs 4
+  python main.py clip.mp4 --preset "Balanced"
+  python main.py clip.mp4 --last
+  python main.py 00001.MTS --convert mp4
+  ```
+
+  `python main.py --help` lists everything. YouTube links and the date burn-in need the menus.
+
 ## Output folders
 
 Results are sorted by what was done to the file, inside one `output` folder next to the script. A folder is only created when it is used.
@@ -120,14 +143,22 @@ When the input is a folder or a YouTube playlist, the results go into a subfolde
 
 ## Compress
 
-1. Drag in a video, audio file or image (or a folder of videos)
-2. Choose the target size (1 / 8 / 10 / 20 / 25 / 50 / 100 / 500 MiB or custom)
-3. Choose the output format
-4. Choose the compression level
-5. For video: GPU encoding (NVENC, MP4 only, shown when available), 2-pass encoding, frame rate, saturation
-6. For a bulk job: how many files to process at once (see [Parallel processing](#parallel-processing))
+1. Drag in a video, audio file or image, or a folder of them
+2. Pick the settings:
+   * **Same as last time**: what you used last for this kind of file
+   * **A preset**: Quick share, Balanced, High quality, Space saver and so on, or one you saved yourself
+   * **Choose the settings myself**: target size, format, compression level, encoder (CPU or GPU), 2-pass, frame rate and saturation. Your last answers are already selected
+3. For a bulk job: how many files to process at once (see [Parallel processing](#parallel-processing))
 
-Output formats depend on the input. Video: MP4, WebM, AV1 MKV, or audio only (MP3, M4A, OGG). Audio: MP3, M4A, OGG. Images: PNG/JPEG (PNG if it fits, otherwise JPEG), WebP, AVIF. Video inputs include MTS / M2TS (AVCHD), MP4, MOV, MKV, AVI, MPG, WMV, WebM, 3GP, FLV and MXF.
+A custom size can be `1.5`, `500 KB` or `25 MB`. A number without a unit is MiB.
+
+**Trimming.** For a single video or audio file, choose **Trim it first** in the settings menu and type where to start and end, like `0:15` and `1:02.5`. A shorter clip gets more quality in the same size.
+
+**Files that already fit.** In a bulk job, a file that is already under the target and in the chosen format is skipped and stays where it is. For a single file you're asked first. If only the container is different (for example an MKV with H.264 and AAC going to MP4), it is copied into the new one without re-encoding. When a video has to be re-encoded anyway, for example to change the saturation, it aims for the original size at most.
+
+**Your own presets.** When a compress job is done, choose **Save these settings as a preset**. It shows up in the settings menu from then on, where you can also delete it.
+
+Output formats depend on the input. Video: MP4 (H.264), HEVC MP4 (H.265), WebM, AV1 MKV, or audio only (MP3, M4A, OGG). Audio: MP3, M4A, OGG. Images: PNG/JPEG (PNG if it fits, otherwise JPEG), WebP, AVIF. Video inputs include MTS / M2TS (AVCHD), MP4, MOV, MKV, AVI, MPG, WMV, WebM, 3GP, FLV and MXF. Bulk jobs also take PNG, JPEG, WebP, AVIF, BMP and TIFF photos, and MP3, M4A, AAC, OGG, Opus, FLAC, WAV, WMA, AIFF and AC-3 audio.
 
 ## Parallel processing
 
@@ -183,7 +214,7 @@ Paste a YouTube link at the first prompt instead of a file path.
    * Audio: best, up to 128 kbps, or up to 64 kbps
 4. Choose whether to compress it afterwards
    * **No**: saved to the output folder (video as MP4, audio as M4A)
-   * **Yes**: the usual size / format / level questions follow, only the compressed file is kept
+   * **Yes**: the usual settings menu follows (with trimming, for a single video), only the compressed file is kept
 
 A video that fails (private, deleted, region-locked) is skipped and the rest continue.
 
@@ -246,7 +277,9 @@ Notes:
 ## Notes
 
 * CPU encoding gives the most accurate file size
-* GPU encoding (NVENC) is single-pass, faster but less precise
+* GPU encoding is single-pass, faster but less precise. Only GPU encoders that really work on your computer are offered. If one fails on a file, that file is done on the CPU
+* The audio of a compressed video gets up to 256 kbps (AAC) or 192 kbps (Opus) when the target leaves room for it
+* Converting HDR needs an ffmpeg with the zscale filter. The full build linked above has it
 * 2-pass encoding is only effective on CPU encoders
 * Adaptive frame rate halves the frame rate (60 to 30, 59.94 to 29.97, 50 to 25) only when that lets the video keep noticeably more resolution, and never goes below 24 fps
 * A fixed frame rate above the source rate is ignored, frames are never duplicated to fake a higher rate
@@ -259,11 +292,30 @@ Notes:
 
 ## Contributing, bug reports and suggestions
 
-Feel free to make improvements. I left some notes inside the source code (`main.py`), so have a look there first.
+Feel free to make improvements. I left some notes inside the source code, so have a look there first. `main.py` only starts the program, the code is in the `ratecap` folder:
+
+| File | What's in it |
+| --- | --- |
+| `app.py` | One job from start to finish: input, options, processing, what's next |
+| `cli.py` | Command line options |
+| `compress.py` | Fitting video, audio and images into a size |
+| `options.py` | The settings menu, presets, trimming |
+| `convert.py` | Convert without re-encoding, and verification |
+| `avchd.py` | Handycam recording dates and the burn-in |
+| `youtube.py` | Links and downloads |
+| `media.py`, `ffmpeg.py` | Reading files with ffprobe, running ffmpeg, finding GPU encoders |
+| `prompts.py`, `progress.py`, `desktop.py`, `common.py` | Menus, progress bars, clipboard and folders, small helpers |
+
+There are automatic tests that make their own tiny clips. Run them before sending a change (about a minute):
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
 
 Bug reports and suggestions are welcome at [github.com/Limitrious/ratecap/issues](https://github.com/Limitrious/ratecap/issues).
 
-**Have a different Handycam or camcorder model?** If you want the same date burn-in with the same style of timestamp as your own camera's video playback, open an issue and post a clear picture of how it should look, preferably with the font (its name or a sample of it). The layout lives in the `DC_*` constants at the top of the date burn-in section of `main.py`.
+**Have a different Handycam or camcorder model?** If you want the same date burn-in with the same style of timestamp as your own camera's video playback, open an issue and post a clear picture of how it should look, preferably with the font (its name or a sample of it). The layout lives in the `DC_*` constants at the top of `ratecap/avchd.py`.
 
 And if you know a simple, lightweight, command-line-style way to make the interface better, I'd love to hear it.
 
@@ -291,4 +343,4 @@ With all those features added, the old UI looked so messy it honestly angered me
 
 MIT, feel free to modify and use
 
-Made in Hanoi, 2026
+Made in Hanoi, 2026

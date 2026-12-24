@@ -2,3 +2,5 @@
 config.json
 output/
 Why I made this.md
+__pycache__/
+.pytest_cache/
