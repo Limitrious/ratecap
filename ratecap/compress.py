@@ -344,7 +344,7 @@ def compress_video(inp: Path, dst_dir: Path, stem: str, o: dict, info: dict, ui:
         stats_ready = False
         tries = []                      # (size, path)
         kbps = video_kbps
-        max_tries = 4
+        max_tries = 6 if two_pass and family == "svtav1" else 4       # its 2-pass sizes are hard to predict
 
         for attempt in range(1, max_tries + 1):
             out_try = td / f"try{attempt}{fmt['ext']}"
@@ -382,6 +382,13 @@ def compress_video(inp: Path, dst_dir: Path, stem: str, o: dict, info: dict, ui:
             # and more careful each time it comes out too big
             aim = {0: 0.975, 1: 0.975, 2: 0.95}.get(sum(t[0] > goal for t in tries), 0.90)
             new_kbps = min(int(kbps * (goal * aim - audio_bytes) / video_bytes), max_kbps)
+            # with one try on each side of the goal, go in between: size does not always follow the bitrate evenly
+            # (2-pass SVT-AV1 jumps), and correcting in proportion would bounce between too small and too big
+            under, over = [t for t in tries if t[0] <= goal], [t for t in tries if t[0] > goal]
+            if under and over:
+                lo, hi = max(under), min(over)
+                if lo[0] < goal * aim and lo[2] < hi[2]:
+                    new_kbps = int(lo[2] + (hi[2] - lo[2]) * (goal * aim - lo[0]) / (hi[0] - lo[0]))
             if new_kbps < 30 or new_kbps == kbps or attempt == max_tries:
                 break
             kbps = new_kbps

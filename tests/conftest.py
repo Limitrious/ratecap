@@ -100,7 +100,7 @@ def answers(monkeypatch):
                     return c.value
             raise AssertionError(f"{want!r} is not one of {[c.title for c in choices]}")
 
-        from ratecap import prompts
+        from ratecap import options, prompts
 
         class Fake:
             def __init__(self, choices=None):
@@ -110,10 +110,12 @@ def answers(monkeypatch):
         import ratecap.avchd, ratecap.youtube               # noqa: E401
         for m in (prompts, app, ratecap.avchd, ratecap.youtube):
             monkeypatch.setattr(m, "ask", ask)
-        for m in (prompts, app):
+        for m in (prompts, app, ratecap.avchd):
             monkeypatch.setattr(m, "qselect", lambda message, choices, default=None: Fake(choices))
             monkeypatch.setattr(m, "qtext", lambda *a, **k: Fake())
-        for name in ("qconfirm", "qpath"):
-            monkeypatch.setattr(app, name, lambda *a, **k: Fake())
+        # every module that asks: a real prompt can't even be created on Windows without a console window
+        for m, name in ((app, "qconfirm"), (app, "qpath"), (ratecap.avchd, "qconfirm")):
+            monkeypatch.setattr(m, name, lambda *a, **k: Fake())
+        monkeypatch.setattr(options, "gpu_encoders", lambda base: [])       # the same menus with and without a GPU
         return left
     return feed
