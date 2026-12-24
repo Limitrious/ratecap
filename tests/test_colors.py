@@ -1,6 +1,9 @@
 """Colors of the menus and of printed lines."""
 import pytest
 import questionary
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.input import DummyInput
+from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.styles import default_ui_style, merge_styles
 from questionary.prompts.common import InquirerControl
 from questionary.styles import merge_styles_default
@@ -21,14 +24,14 @@ def lines(control):
     return out
 
 
-class FakeApplication:
-    def __init__(self, layout=None, **_):
-        self.layout = layout
+@pytest.fixture(autouse=True)
+def no_console():
+    """Menus need a console, and there is none on GitHub's Windows machines."""
+    with create_app_session(input=DummyInput(), output=DummyOutput()):
+        yield
 
 
-def test_only_the_line_under_the_pointer_is_colored(monkeypatch):
-    # no real console is needed (there is none on GitHub's Windows machines)
-    monkeypatch.setattr("questionary.prompts.select.Application", FakeApplication)
+def test_only_the_line_under_the_pointer_is_colored():
     question = prompts.qselect("Pick", choices=["a", "b", "c"], default="b")
     control = next(c for c in question.application.layout.find_all_controls() if isinstance(c, InquirerControl))
     assert [s for _, s in lines(control)] == [{"class:text"}, {"class:pointer", "class:highlighted"}, {"class:text"}]
