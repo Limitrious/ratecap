@@ -1,11 +1,12 @@
 """Real encodes of tiny clips."""
+import re
 import shutil
 import subprocess
 from fractions import Fraction
 
 import pytest
 
-from ratecap import app, compress
+from ratecap import app, compress, media
 from ratecap.common import MIB
 
 
@@ -130,3 +131,90 @@ def test_a_target_that_is_too_small_is_refused(clips, run, make_opts):
 
 def test_ffmpeg_is_found():
     assert subprocess.run(["ffmpeg", "-version"], capture_output=True).returncode == 0
+
+
+def alpha_at(path, x, y):
+    r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-vf", f"format=rgba,crop=1:1:{x}:{y}", "-frames:v", "1",
+                        "-f", "rawvideo", "-"], capture_output=True, check=True)
+    return r.stdout[3]
+
+
+@pytest.mark.parametrize("saturation", [100.0, 140.0])
+@pytest.mark.parametrize("fmt, ext", [("PNG/JPEG", ".png"), ("WebP", ".webp"), ("AVIF", ".avif")])
+def test_a_transparent_picture_stays_transparent(clips, run, probe, make_opts, fmt, ext, saturation):
+    (out,), failed = run([clips / "cutout.png"], opts=make_opts(150_000, fmt, saturation=saturation))
+    r = probe(out)
+    assert not failed and out.suffix == ext and r.size <= 150_000
+    if fmt == "AVIF":                       # older ffmpegs can't show the alpha of an AVIF
+        assert b"auxiliary:alpha" in out.read_bytes()
+    else:
+        assert alpha_at(out, 2, 2) == 0 and alpha_at(out, r.video["width"] // 2, r.video["height"] // 2) == 255
+
+
+def test_a_solid_picture_with_an_alpha_channel_becomes_a_jpeg(clips, run, probe, make_opts):
+    info = media.get_media_info(clips / "solid.png")
+    assert info["streams"][0]["pix_fmt"] == "rgba" and media.alpha_plane(clips / "solid.png", info) is None
+    (out,), _ = run([clips / "solid.png"], opts=make_opts(200_000, "PNG/JPEG"))
+    assert out.suffix == ".jpg" and probe(out).video["width"] == 1600
+
+
+@pytest.mark.parametrize("fmt", ["MP4", "HEVC MP4", "WebM", "AV1 MKV"])
+@pytest.mark.parametrize("two_pass", [False, True])
+def test_a_chosen_resolution(clips, run, probe, make_opts, fmt, two_pass):
+    (out,), _ = run([clips / "big.mp4"], opts=make_opts(400_000, fmt, two_pass=two_pass, resolution=240))
+    r = probe(out)
+    assert (r.video["width"], r.video["height"]) == (426, 240) and r.size <= 400_000
+
+
+def test_resolution_is_the_short_side_and_never_larger(clips, run, probe, make_opts):
+    v = probe(run([clips / "phone.mp4"], opts=make_opts(400_000, resolution=240))[0][0]).video
+    assert (v["width"], v["height"]) == (240, 426)
+    v = probe(run([clips / "big.mp4"], opts=make_opts(400_000, resolution=1080))[0][0]).video
+    assert (v["width"], v["height"]) == (640, 360)
+
+
+def test_original_resolution_is_kept_when_automatic_would_shrink(clips, run, probe, make_opts):
+    def width(**more):
+        return probe(run([clips / "big.mp4"], opts=make_opts(150_000, **more))[0][0]).video["width"]
+    assert width() < 640 and width(resolution="original") == 640
+
+
+def test_a_video_that_fits_is_only_redone_for_a_smaller_resolution(clips, run, probe, make_opts):
+    assert not run([clips / "small.mp4"], opts=make_opts(25 * MIB, resolution=720))[0]
+    assert probe(run([clips / "small.mp4"], opts=make_opts(25 * MIB, resolution=240))[0][0]).video["height"] == 240
+
+
+@pytest.mark.parametrize("two_pass", [False, True])
+@pytest.mark.parametrize("name", ["big.mp4", "big.mkv", "silent.mp4"])
+def test_mute(clips, run, probe, make_opts, name, two_pass):
+    (out,), _ = run([clips / name], opts=make_opts(200_000, two_pass=two_pass, sound="mute"))
+    assert probe(out).audio is None and probe(out).size <= 200_000
+
+
+@pytest.mark.parametrize("name, sound", [("small.mp4", "mute"), ("small.mkv", "mute"), ("uneven.mp4", "even")])
+def test_only_the_sound_changes_when_the_file_fits(clips, run, probe, make_opts, monkeypatch, name, sound):
+    monkeypatch.setattr(compress, "compress_video", None)           # an encode of the picture would crash
+    (out,), _ = run([clips / name], opts=make_opts(25 * MIB, sound=sound))
+    assert out.suffix == ".mp4" and (probe(out).audio is None) == (sound == "mute")
+
+
+def loudness(path, start):
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-ss", str(start), "-t", "3", "-i", str(path), "-vn", "-af", "volumedetect",
+                        "-f", "null", "-"], capture_output=True, text=True)
+    return float(re.search(r"mean_volume: (-?[\d.]+)", r.stderr).group(1))
+
+
+@pytest.mark.parametrize("fmt", ["MP3", "M4A", "OGG"])
+def test_even_volume(clips, run, probe, make_opts, fmt):
+    src = clips / "uneven.wav"
+    (out,), _ = run([src], opts=make_opts(300_000, fmt, sound="even"))
+    before, after = ([loudness(p, t) for t in (2, 11, 20)] for p in (src, out))
+    assert max(before) - min(before) > 15 and max(after) - min(after) < 8
+    assert probe(out).duration == pytest.approx(24, abs=0.2)
+
+
+@pytest.mark.parametrize("two_pass", [False, True])
+def test_even_volume_in_a_video(clips, run, probe, make_opts, two_pass):
+    (out,), _ = run([clips / "big.mp4"], opts=make_opts(400_000, two_pass=two_pass, sound="even"))
+    r = probe(out)
+    assert r.audio["sample_rate"] == probe(clips / "big.mp4").audio["sample_rate"] and r.size <= 400_000

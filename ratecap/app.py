@@ -29,16 +29,16 @@ from .common import (
     DEFAULT_OUTPUT_FOLDER, _int, console, cpu_count, ffmpeg_threads, fmt_bytes, fmt_duration, fmt_secs, fmt_size,
     load_config, save_config, to_path, unique_path,
 )
-from .compress import already_fits, compress_one
+from .compress import already_fits, compress_one, save_part
 from .convert import ask_convert_options, convert_one
 from .ffmpeg import check_ffmpeg, kill_active
 from .media import (
     KIND_NOUN, audio_stream, collect_media, detect_type, file_kind, get_duration, get_media_info, media_lines,
     natural_key, probe_files,
 )
-from .options import ask_save_preset, ask_settings, describe, trim_text
+from .options import ask_save_preset, ask_settings, ask_trim, describe, last_opts, trim_text
 from .progress import UI, Lane
-from .prompts import BACK, ask, choose_items, kv, qconfirm, qpath, qselect, qtext, section
+from .prompts import BACK, ask, choose_items, kv, qconfirm, qpath, qselect, qselect_back, qtext, section
 from .youtube import ask_youtube_options, download_one, parse_link, youtube_flow
 
 
@@ -64,7 +64,7 @@ class Source:
 @dataclass
 class Job:
     """Everything needed to process the files without asking anything more (so failed ones can be retried)."""
-    action: str                                 # compress / convert / burn_hq
+    action: str                                 # compress / trim / convert / burn_hq
     source: Source
     items: list
     dest: Path
@@ -287,10 +287,36 @@ def single_duration(src: Source) -> float | None:
         return None
 
 
+def ask_action(src: Source, config: dict) -> tuple:
+    """What to do with ordinary files: (action, trim). Trimming is not a job of its own that ends there: right after it
+    comes the choice to compress the part or just save it."""
+    duration = single_duration(src)
+    choices = [questionary.Choice("Compress to a target size", "compress")]
+    if duration:
+        choices.append(questionary.Choice("Trim it first, then compress it or just save that part", "trim"))
+    if src.kind == "video":
+        choices.append(questionary.Choice("Convert without re-encoding (lossless, e.g. camcorder MTS to MP4)", "convert"))
+    if len(choices) == 1:
+        return "compress", None
+    while True:
+        action = ask(qselect("What do you want to do?", choices=choices))
+        if action != "trim":
+            return action, None
+        last = last_opts(config, src.kind, audio_stream(src.info) is not None)
+        trim = ask_trim(duration, None, (src.local[0], src.info), *([last["target"]] if last else []))
+        if trim:
+            action = qselect_back("What do you want to do with this part?", [
+                ("Compress to a target size", "compress"),
+                ("Just save it (exact start, very high quality, no size limit)" if src.kind == "video" else
+                 "Just save it (without re-encoding)", "trim")])
+            if action is not BACK:
+                return action, trim
+
+
 def ask_job(src: Source, config: dict) -> Job | None:
     """Section 2: what to do and how. None when there is nothing left to do."""
     section("2  Options")
-    action, burn_map = "compress", {}
+    action, burn_map, trim = "compress", {}, None
     if src.is_mts and ask_burn({f: src.clips[f] for f in src.local if f in src.clips}):
         action = ask(qselect("How should it be saved?", choices=[
             questionary.Choice("Keep high quality (no size limit)", "burn_hq"),
@@ -304,21 +330,21 @@ def ask_job(src: Source, config: dict) -> Job | None:
         if not src.local:
             console.print("[yellow]Nothing left to process[/yellow]")
             return None
-    elif src.plan is None and src.kind == "video":
-        action = ask(qselect("What do you want to do?", choices=[
-            questionary.Choice("Compress to a target size", "compress"),
-            questionary.Choice("Convert without re-encoding (lossless, e.g. camcorder MTS to MP4)", "convert"),
-        ]))
+    elif src.plan is None:
+        action, trim = ask_action(src, config)
 
     set_ = {"burn_map": burn_map}
     if action == "convert":
         set_["convert"] = ask_convert_options(config)
     elif action == "burn_hq":
         set_["burn"] = ask_burn_quality(config)
+    elif action == "trim":
+        set_["trim"] = trim
     elif src.plan is None or src.plan["compress"]:
         while True:
             has_audio = bool(src.plan) or src.several or audio_stream(src.info) is not None
-            got = ask_settings(src.kind, has_audio, config, can_back=bool(src.plan), duration=single_duration(src))
+            got = ask_settings(src.kind, has_audio, config, can_back=bool(src.plan), duration=single_duration(src),
+                               clip=None if src.plan or src.several else (src.local[0], src.info), trim=trim)
             if got is not BACK:
                 set_["opts"], set_["trim"] = got
                 break
@@ -354,6 +380,8 @@ def output_category(job: str, plan: dict | None, local: list) -> str:
     avchd = bool(local) and all(f.suffix.lower() in MTS_EXTS for f in local)     # Handycam clips
     if job == "convert":
         return "avchd_converted" if avchd else "converted"
+    if job == "trim":
+        return "trimmed"
     if job == "burn_hq":
         return "avchd_datecode"
     return "avchd_compressed" if avchd else "compressed"
@@ -406,6 +434,9 @@ def print_job(job: Job) -> None:
         kv("Then" if plan else "Job", f"{'Burn in date and ' if job.burn_map else ''}compress to {describe(job.opts)}")
         if job.trim:
             kv("Trim", trim_text(job.trim))
+    elif job.trim:
+        kv("Job", "Save the trimmed part")
+        kv("Trim", trim_text(job.trim))
     elif c:
         kv("Job", f"Lossless convert to {c['container'].upper()}, "
                   f"audio {'kept' if c['audio'] == 'keep' else 'to AAC'}, verify {'on' if c['verify'] else 'off'}")
@@ -444,6 +475,8 @@ def process(job: Job) -> tuple:
         """The finished file, or None when it was left alone because it already fits."""
         if job.action == "convert":
             return convert_one(path, dest, job.convert, info, lane)
+        if job.action == "trim":
+            return save_part(path, dest, info, lane, job.trim)
         if job.action == "burn_hq":
             b = job.burn
             return burn_quality(path, dest, path.stem + "_datecode", info, job.burn_map[path],
@@ -613,7 +646,7 @@ def print_banner() -> None:
     grid.add_row("", tree)
     console.print(Panel(
         Group("[accent.bold]RATECAP[/]",
-              "[dim]compress | convert | YouTube | AVCHD date burn-in | bulk[/]",
+              "[dim]compress | trim | convert | YouTube | AVCHD date burn-in | bulk[/]",
               "", grid),
         border_style="accent", padding=(0, 2), expand=False))
 

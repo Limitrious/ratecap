@@ -164,6 +164,29 @@ def is_hdr(v: dict | None) -> bool:
     return bool(v) and v.get("color_transfer") in HDR_TRANSFERS
 
 
+def alpha_plane(path: Path, info: dict) -> str | None:
+    """Where a picture keeps its transparency: "inside" the picture or in a "separate" one (AVIF). None if it has none, also
+    when it could have some but every pixel is solid, as in most screenshots."""
+    streams = [s for s in info.get("streams", []) if s.get("codec_type") == "video"]
+    fmt = streams[0].get("pix_fmt") or "" if streams else ""
+    if path.suffix.lower() == ".avif" and len(streams) == 2 and (streams[1].get("pix_fmt") or "").startswith("gray") \
+            and all(streams[0].get(k) == streams[1].get(k) for k in ("width", "height")):
+        where, args = "separate", ["-map", "0:v:1", "-vf", "format=gray"]
+    elif fmt == "pal8" or any(x in fmt for x in ("rgba", "bgra", "argb", "abgr", "yuva", "gbrap")) or fmt.startswith("ya"):
+        where, args = "inside", ["-map", "0:v:0", "-vf", "format=rgba,alphaextract"]
+    else:
+        return None
+    args[-1] += ",signalstats,metadata=print:key=lavfi.signalstats.YMIN:file=-"
+    try:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", str(path), *args,
+                            "-frames:v", "1", "-f", "null", NULL_DEVICE],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return where
+    lowest = re.search(r"YMIN=(\d+)", r.stdout)
+    return None if lowest and int(lowest.group(1)) == 255 else where
+
+
 def range_bytes(path: Path, start: float, length: float) -> int | None:
     """How many bytes of the file belong to this stretch of it (reads the packet sizes, decodes nothing)."""
     try:

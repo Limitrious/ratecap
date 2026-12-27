@@ -9,9 +9,10 @@ import questionary
 from rich.markup import escape
 
 from .common import MIB, _float, console, fmt_size, fmt_time, parse_size, parse_time, save_config
-from .compress import COMPRESSION_LEVELS, allowed_formats, format_named
+from .compress import COMPRESSION_LEVELS, SOUND_MODES, allowed_formats, format_named
 from .ffmpeg import GPU_VENDORS, gpu_encoders
 from .prompts import BACK, kv, qselect_back, qtext_back
+from .trim import screen_works, trim_screen
 
 # frame rate choices: "original" keeps the source, "auto" lets ratecap decide, otherwise an exact rate
 FPS_CHOICES = [
@@ -27,6 +28,24 @@ FPS_CHOICES = [
     ("23.976 fps (NTSC film)", Fraction(24000, 1001)),
 ]
 
+# "auto" shrinks only as far as the target size needs, a number is the short side
+RESOLUTION_CHOICES = [
+    ("Automatic (ratecap picks based on the target size)", "auto"),
+    ("Keep original", "original"),
+    ("2160p (4K)", 2160),
+    ("1440p", 1440),
+    ("1080p", 1080),
+    ("720p", 720),
+    ("480p", 480),
+    ("360p", 360),
+]
+
+SOUND_CHOICES = [
+    ("Keep as it is", "keep"),
+    ("Even out the volume (quiet parts louder, loud parts softer)", "even"),
+    ("Mute (no sound)", "mute"),
+]
+
 SIZE_CHOICES = {
     "image": [("200 KB", 200_000), ("500 KB   ← good for web pages", 500_000), ("1 MiB", MIB), ("2 MiB", 2 * MIB),
               ("5 MiB", 5 * MIB), ("10 MiB", 10 * MIB)],
@@ -38,7 +57,7 @@ SIZE_CHOICES = {
 
 def _preset(name: str, kind: str, target: int, fmt: str, level: str = "normal") -> dict:
     return {"name": name, "kind": kind, "target": target, "format": fmt, "level": level, "encoder": "cpu",
-            "two_pass": True, "fps": "original", "saturation": 100.0}
+            "two_pass": True, "resolution": "auto", "fps": "original", "saturation": 100.0, "sound": "keep"}
 
 
 BUILTIN_PRESETS = [
@@ -59,7 +78,17 @@ BUILTIN_PRESETS = [
 
 def opts_to_saved(o: dict) -> dict:
     return {"target": o["target"], "format": o["fmt"]["name"], "level": o["level"], "encoder": o["encoder"],
-            "two_pass": o["two_pass"], "fps": str(o["fps"]), "saturation": o["saturation"]}
+            "two_pass": o["two_pass"], "resolution": o["resolution"], "fps": str(o["fps"]), "saturation": o["saturation"],
+            "sound": o["sound"]}
+
+
+def parse_resolution(text) -> object:
+    """"auto", "original" or the short side in pixels ("720p", "720", "4k"). None if it isn't one of those."""
+    text = str(text).strip().lower()
+    if text in ("auto", "original"):
+        return text
+    text = {"4k": "2160", "2k": "1440"}.get(text, text[:-1] if text.endswith("p") else text)
+    return int(text) if text.isascii() and text.isdigit() and 144 <= int(text) <= 4320 else None
 
 
 def parse_fps(text) -> object:
@@ -83,14 +112,15 @@ def saved_to_opts(s, kind: str, has_audio: bool = True) -> dict | None:
     if not isinstance(s, dict):
         return None
     fmt, fps, sat = format_named(s.get("format")), parse_fps(s.get("fps", "original")), _float(s.get("saturation"), 100.0)
-    target = s.get("target")
+    target, resolution, sound = s.get("target"), parse_resolution(s.get("resolution", "auto")), s.get("sound", "keep")
     if fmt is None or fmt not in allowed_formats(kind, has_audio) or fps is None or not 0 <= sat <= 200 \
             or not isinstance(target, int) or isinstance(target, bool) or target < 1000 \
-            or s.get("level") not in COMPRESSION_LEVELS:
+            or s.get("level") not in COMPRESSION_LEVELS or resolution is None or sound not in SOUND_MODES:
         return None
     encoder = s.get("encoder")
     return {"target": target, "fmt": fmt, "level": s["level"], "two_pass": bool(s.get("two_pass", True)),
-            "encoder": encoder if encoder in GPU_VENDORS and fmt.get("gpu") else "cpu", "fps": fps, "saturation": sat}
+            "encoder": encoder if encoder in GPU_VENDORS and fmt.get("gpu") else "cpu", "resolution": resolution, "fps": fps,
+            "saturation": sat, "sound": "keep" if sound == "mute" and fmt["kind"] != "video" else sound}
 
 
 def check_encoder(o: dict) -> dict:
@@ -146,12 +176,16 @@ def describe(o: dict) -> str:
             bits.append(GPU_VENDORS[o["encoder"]])
         elif o["two_pass"]:
             bits.append("2-pass")
+        if o["resolution"] != "auto":
+            bits.append("original resolution" if o["resolution"] == "original" else f"{o['resolution']}p")
         if o["fps"] == "auto":
             bits.append("adaptive fps")
         elif o["fps"] != "original":
             bits.append(f"{float(o['fps']):.5g} fps")
     if o["fmt"]["kind"] != "audio" and o["saturation"] != 100:
         bits.append(f"saturation {o['saturation']:g}%")
+    if o["fmt"]["kind"] != "image" and o["sound"] != "keep":
+        bits.append("muted" if o["sound"] == "mute" else "even volume")
     return ", ".join(bits)
 
 
@@ -169,8 +203,21 @@ def trim_text(trim: tuple) -> str:
     return f"{fmt_time(trim[0])} to {fmt_time(trim[0] + trim[1])}  ({fmt_time(trim[1])} long)"
 
 
-def ask_trim(duration: float, current: tuple | None) -> tuple | None:
-    """Start and end of the part to keep. Back (b) returns to what was set before."""
+def ask_trim(duration: float, current: tuple | None, clip: tuple | None = None, target: int = 25 * MIB) -> tuple | None:
+    """Start and end of the part to keep: on the trim screen for a file on this computer (`clip` is its path and info),
+    typed otherwise. Going back returns what was set before."""
+    if clip and screen_works():
+        part = trim_screen(*clip, duration, current, target)
+        if part is BACK:
+            return current
+        trim = make_trim(*part, duration)
+        if trim == (0.0, duration):
+            return None
+        if trim:
+            kv("Trim", trim_text(trim))
+            return trim
+        console.print("[yellow]That part is too short, keep at least 0.1 seconds[/yellow]")
+        return current
     total = fmt_time(duration)
     while True:
         a = qtext_back(f"Start at, like 0:15  (length {total})", default="0:00",
@@ -197,10 +244,11 @@ def ask_trim(duration: float, current: tuple | None) -> tuple | None:
 # THE QUESTIONS
 # ──────────────────────────────────────────────────────────────────────────────
 
-def ask_settings(kind: str, has_audio: bool, config: dict, can_back: bool = False, duration: float | None = None):
+def ask_settings(kind: str, has_audio: bool, config: dict, can_back: bool = False, duration: float | None = None,
+                 clip: tuple | None = None, trim: tuple | None = None):
     """The one menu most jobs need: last settings, a preset, or answer everything. With `duration` (a single video or
-    audio file) it also offers trimming. Returns (options, trim) or BACK."""
-    trim = None
+    audio file) it also offers trimming, on a timeline if `clip` has its
+    (path, info). `trim` is what was picked before. Returns (options, trim) or BACK."""
     while True:
         last = last_opts(config, kind, has_audio)
         choices = [questionary.Choice(f"Same as last time  •  {describe(last)}", "last")] if last else []
@@ -218,7 +266,7 @@ def ask_settings(kind: str, has_audio: bool, config: dict, can_back: bool = Fals
         if val is BACK:
             return BACK
         if val == "trim":
-            trim = ask_trim(duration, trim)
+            trim = ask_trim(duration, trim, clip, last["target"] if last else 25 * MIB)
             continue
         if val == "delete":
             mine = user_presets(config)
@@ -238,19 +286,19 @@ def ask_settings(kind: str, has_audio: bool, config: dict, can_back: bool = Fals
 
 
 def ask_options(kind: str, has_audio: bool, config: dict) -> dict:
-    """Target size, format, level and (for video/image) encoder/frame-rate/saturation questions, starting from the
+    """Target size, format, level and (for video/image) encoder/resolution/frame-rate/saturation/sound questions, starting from the
     settings used last time. Any question can go back to the previous one (type b, or pick << Back) instead of
     restarting. Going back out of the very first one returns BACK."""
     sizes = SIZE_CHOICES["image" if kind == "image" else "other"]
     YES_NO = [("Yes", True), ("No", False)]
-    STAGES = ["size", "format", "level", "encoder", "two_pass", "fps", "saturation"]
+    STAGES = ["size", "format", "level", "encoder", "two_pass", "resolution", "fps", "saturation", "sound"]
     ans: dict = last_opts(config, kind, has_audio) or {}
     i, direction = 0, 1
     while i < len(STAGES):
         if i < 0:
             return BACK
         stage = STAGES[i]
-        video = stage in ("encoder", "two_pass", "fps") and ans["fmt"]["kind"] == "video"
+        video = stage in ("encoder", "two_pass", "resolution", "fps") and ans["fmt"]["kind"] == "video"
 
         if stage == "size":
             custom = "Custom...  (500 KB, 1.5 MiB, ...)"
@@ -305,6 +353,16 @@ def ask_options(kind: str, has_audio: bool, config: dict) -> dict:
                 direction = -1; i -= 1; continue
             ans["two_pass"] = val
 
+        elif stage == "resolution":
+            if not video:
+                ans["resolution"] = "auto"
+                i += direction; continue
+            val = qselect_back("Resolution (never made larger than the source)", RESOLUTION_CHOICES,
+                               default=ans.get("resolution"))
+            if val is BACK:
+                direction = -1; i -= 1; continue
+            ans["resolution"] = val
+
         elif stage == "fps":
             if not video:
                 ans["fps"] = "original"
@@ -314,7 +372,7 @@ def ask_options(kind: str, has_audio: bool, config: dict) -> dict:
                 direction = -1; i -= 1; continue
             ans["fps"] = val
 
-        else:  # saturation
+        elif stage == "saturation":
             if ans["fmt"]["kind"] == "audio":
                 ans["saturation"] = 100.0
                 i += direction; continue
@@ -327,10 +385,20 @@ def ask_options(kind: str, has_audio: bool, config: dict) -> dict:
                 val = 100.0
             ans["saturation"] = max(0.0, min(200.0, val))
 
+        else:  # sound
+            if ans["fmt"]["kind"] == "image" or not has_audio:
+                ans["sound"] = "keep"
+                i += direction; continue
+            val = qselect_back("Sound", [c for c in SOUND_CHOICES if c[1] != "mute" or ans["fmt"]["kind"] == "video"],
+                               default=ans.get("sound"))
+            if val is BACK:
+                direction = -1; i -= 1; continue
+            ans["sound"] = val
+
         direction = 1
         i += 1
 
-    return {k: ans[k] for k in ("target", "fmt", "level", "encoder", "two_pass", "fps", "saturation")}
+    return {k: ans[k] for k in ("target", "fmt", "level", "encoder", "two_pass", "resolution", "fps", "saturation", "sound")}
 
 
 def ask_save_preset(config: dict, kind: str, o: dict) -> None:

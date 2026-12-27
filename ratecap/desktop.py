@@ -40,6 +40,40 @@ def open_folder(path: Path) -> bool:
         return False
 
 
+def beside_active_window(w: int) -> tuple | None:
+    """Windows: where a new window of width `w` fits next to the one in use, or else in the top right corner of its screen."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class MonitorInfo(ctypes.Structure):
+            _fields_ = [("size", wintypes.DWORD), ("screen", wintypes.RECT), ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+
+        user32 = ctypes.WinDLL("user32")
+        user32.GetForegroundWindow.restype = user32.MonitorFromWindow.restype = ctypes.c_void_p
+        window, monitor = ctypes.c_void_p(user32.GetForegroundWindow()), MonitorInfo()
+        rect, monitor.size = wintypes.RECT(), ctypes.sizeof(MonitorInfo)
+        if not user32.GetWindowRect(window, ctypes.byref(rect)) or not user32.GetMonitorInfoW(
+                ctypes.c_void_p(user32.MonitorFromWindow(window, 2)), ctypes.byref(monitor)):
+            return None
+        return spot_beside((rect.left, rect.top, rect.right), (monitor.work.left, monitor.work.top, monitor.work.right), w)
+    except (OSError, AttributeError):
+        return None
+
+
+def spot_beside(window: tuple, screen: tuple, w: int) -> tuple:
+    """(left, top) for a window of width `w`; the other two are given as (left, top, right)."""
+    title_bar = 40
+    top = max(window[1], screen[1]) + title_bar
+    if window[2] + w <= screen[2]:
+        return window[2], top
+    if window[0] - w >= screen[0]:
+        return window[0] - w, top
+    return max(screen[0], screen[2] - w), screen[1] + title_bar
+
+
 def can_copy_files(count: int) -> bool:
     if os.name == "nt":
         return True

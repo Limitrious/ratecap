@@ -20,21 +20,32 @@ def files(folder):
     return sorted(p.name for p in folder.rglob("*") if p.is_file())
 
 
-def test_menus_then_same_as_last_time(clips, out, answers):
-    left = answers("Compress", "Choose the settings", "Custom", "500 KB", "MP4", "fastest", "No", "Keep original", "100",
-                   "Process something else",
+def test_menus_then_same_as_last_time(clips, out, answers, probe):
+    left = answers("Compress", "Choose the settings", "Custom", "500 KB", "MP4", "fastest", "No", "720p", "Keep original", "100",
+                   "Mute", "Process something else",
                    str(clips / "big.mkv"), "Compress", "Same as last time", "Quit")
     app.interactive([str(clips / "big.mp4")])
     assert not left
     assert files(out) == ["big_compressed.mp4", "big_compressed_1.mp4"]
-    assert load_config()["last"]["video"]["target"] == 500_000
+    last = load_config()["last"]["video"]
+    assert (last["target"], last["resolution"], last["sound"]) == (500_000, 720, "mute")
+    assert all(probe(p).audio is None for p in out.rglob("*.mp4"))
 
 
 def test_trim_in_the_menus(clips, out, answers, probe):
-    left = answers("Compress", "Trim it first", "0:01", "0:02", "Quick share", "Quit")
-    app.interactive([str(clips / "big.mp4")])
-    assert not left
-    assert probe(next(out.rglob("*.mp4"))).duration == pytest.approx(1, abs=0.15)
+    # in the settings, in the first menu (also after changing one's mind), and without compressing
+    for replies in (["Compress", "Trim it first", "0:01", "0:02", "Quick share"],
+                    ["Trim it first", "0:01", "0:02", "<< Back", "Trim it first", "b", "Trim it first", "0:01", "0:02",
+                     "Compress", "Quick share"],
+                    ["Trim it first", "0:01", "0:02", "Just save it"]):
+        left = answers(*replies, "Quit")
+        app.interactive([str(clips / "big.mp4")])
+        assert not left
+    assert files(out) == ["big_compressed.mp4", "big_compressed_1.mp4", "big_trimmed.mp4"]
+    assert all(probe(p).duration == pytest.approx(1, abs=0.15) for p in out.rglob("*.mp4"))
+    left = answers("Trim it first", "5", "8", "Just save it", "Quit")
+    app.interactive([str(clips / "song.mp3")])
+    assert not left and probe(out / "trimmed" / "song_trimmed.mp3").duration == pytest.approx(3, abs=0.1)
 
 
 def test_going_back(clips, out, answers):
@@ -88,6 +99,14 @@ def test_command_line(clips, tmp_path):
     assert files(out) == ["big.mkv", "big_compressed.mp4", "photo_compressed.webp"]
 
 
+def test_resolution_and_sound_on_the_command_line(clips, tmp_path, probe):
+    out = tmp_path / "x"
+    assert cli.main([str(clips / "big.mp4"), "--size", "1", "--level", "fastest", "--resolution", "240p", "--sound", "mute",
+                     "--output", str(out)]) == 0
+    r = probe(next(out.rglob("*.mp4")))
+    assert (r.video["width"], r.video["height"], r.audio) == (426, 240, None)
+
+
 @pytest.mark.parametrize("args", [
     ["--size", "10"], ["{f}", "--size", "lots"], ["{f}", "--level", "fast"], ["{f}", "--size", "1", "--format", "nope"]])
 def test_wrong_options_stop_with_a_message(clips, args):
@@ -98,6 +117,7 @@ def test_wrong_options_stop_with_a_message(clips, args):
 
 @pytest.mark.parametrize("args", [
     ["nothing.mp4", "--size", "1"], ["{f}", "--size", "1", "--format", "webp"], ["{f}", "--preset", "nope"], ["{f}", "--last"],
+    ["{f}", "--size", "1", "--format", "mp3", "--sound", "mute"], ["{f}", "--size", "1", "--format", "mp3", "--resolution", "720p"],
     ["{f}", "--size", "1", "--start", "3", "--end", "2"], ["https://youtu.be/abc", "--size", "1"]])
 def test_impossible_requests_stop_with_a_message(clips, args):
     assert cli.main([a.replace("{f}", str(clips / "small.mp4")) for a in args]) == 2

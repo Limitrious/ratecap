@@ -11,10 +11,10 @@ from rich.markup import escape
 
 from . import __version__, app, desktop
 from .common import MIB, console, fmt_duration, load_config, parse_size, parse_time, to_path
-from .compress import COMPRESSION_LEVELS, FORMATS, allowed_formats, format_named
+from .compress import COMPRESSION_LEVELS, FORMATS, SOUND_MODES, allowed_formats, format_named
 from .ffmpeg import GPU_VENDORS, check_ffmpeg
 from .media import KIND_NOUN, audio_stream
-from .options import check_encoder, last_opts, make_trim, parse_fps, presets_for
+from .options import check_encoder, last_opts, make_trim, parse_fps, parse_resolution, presets_for
 from .youtube import parse_link
 
 # what to type for each output format
@@ -61,8 +61,11 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--level", choices=COMPRESSION_LEVELS, help="speed against quality")
     g.add_argument("--encoder", choices=["cpu", *GPU_VENDORS], help="CPU or a GPU: nvenc = NVIDIA, amf = AMD, qsv = Intel")
     g.add_argument("--single-pass", action="store_true", help="skip the first of the two passes")
+    g.add_argument("--resolution", type=_checked(parse_resolution, "a resolution like 720p"),
+                   help="auto, original or a height like 1080p or 720p (video)")
     g.add_argument("--fps", type=_checked(parse_fps, "a frame rate like 30 or 29.97"), help="original, auto or a rate")
     g.add_argument("--saturation", type=_checked(_percent, "a percentage from 0 to 200"), help="0 to 200, 100 = unchanged")
+    g.add_argument("--sound", choices=SOUND_MODES, help="keep it, even out the volume, or mute (video)")
     g.add_argument("--start", type=_checked(parse_time, "a time like 1:23"), help="keep only from here (one file)")
     g.add_argument("--end", type=_checked(parse_time, "a time like 1:23"), help="...to here")
     g.add_argument("--no-verify", action="store_true", help="with --convert: don't compare the result with the original")
@@ -85,7 +88,7 @@ def build_opts(a: argparse.Namespace, kind: str, has_audio: bool, config: dict) 
             raise ValueError(f"there are no settings from last time for {KIND_NOUN[kind]} yet")
     else:
         o = {"target": 25 * MIB, "fmt": format_named(DEFAULT_FORMAT[kind]), "level": "normal", "encoder": "cpu",
-             "two_pass": True, "fps": "original", "saturation": 100.0}
+             "two_pass": True, "resolution": "auto", "fps": "original", "saturation": 100.0, "sound": "keep"}
     o = dict(o)
     if a.format:
         o["fmt"] = format_named(FORMAT_NAMES[a.format])
@@ -93,7 +96,15 @@ def build_opts(a: argparse.Namespace, kind: str, has_audio: bool, config: dict) 
             raise ValueError(f"{KIND_NOUN[kind]} can't be saved as {o['fmt']['name']}")
         if not o["fmt"].get("gpu"):
             o["encoder"] = "cpu"
-    for key, val in (("target", a.size), ("level", a.level), ("fps", a.fps), ("saturation", a.saturation)):
+    out = o["fmt"]["kind"]
+    if a.resolution is not None and out != "video":
+        raise ValueError("--resolution is for videos")
+    if a.sound == "mute" and out != "video" or a.sound and out == "image":
+        raise ValueError(f"--sound {a.sound} doesn't work with {o['fmt']['name']}")
+    if o["sound"] == "mute" and out != "video":         # from a preset, with another --format
+        o["sound"] = "keep"
+    for key, val in (("target", a.size), ("level", a.level), ("resolution", a.resolution), ("fps", a.fps),
+                     ("saturation", a.saturation), ("sound", a.sound)):
         if val is not None:
             o[key] = val
     if a.encoder:

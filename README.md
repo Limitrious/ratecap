@@ -6,7 +6,7 @@ A simple, offline, FFmpeg-based tool with a console interface. Fit video, audio 
 
 * Compress video, audio and images to a target file size, from a few KB up
 * Presets, your own saved presets, and "Same as last time", so most jobs take two or three menus
-* Trim a video or audio file before compressing it
+* Trim a video or audio file before compressing it, on a timeline with a picture and playback with sound
 * Small files never grow: files that already fit are skipped, and re-encoding never aims above the original size
 * HDR videos are converted to normal color, so they look right everywhere
 * Lossless converter: re-wrap video into MP4 or MKV with no re-encoding, with optional verification
@@ -23,6 +23,9 @@ A simple, offline, FFmpeg-based tool with a console interface. Fit video, audio 
 * When it's done: open the folder, copy the file to paste it into a chat, or retry the ones that failed
 * Drop files on the script's icon, use "Send to", or run it as a command without any questions
 * Frame rate control: keep original, a fixed rate (60, 59.94, 50, 30, 29.97, 25, 24, 23.976) or adaptive
+* Resolution control: automatic, keep original, or 2160p, 1440p, 1080p, 720p, 480p and 360p
+* Sound control: keep it, even out the volume, or mute the video
+* Transparent images stay transparent in every image format
 * Compression levels: fastest / fast / normal / maximum
 * Saturation adjustment (0-200%) for video and images
 * Per-file progress with the time each file took and its size before and after, plus an overall bar with ETA in bulk jobs
@@ -34,7 +37,7 @@ A simple, offline, FFmpeg-based tool with a console interface. Fit video, audio 
 ## Requirements
 
 * Python 3.9 or newer. **Python 3.15.2 is recommended**: it supports lazy imports, so ratecap starts noticeably faster.
-* FFmpeg & ffprobe (add to PATH)
+* FFmpeg & ffprobe (add to PATH). Playing a part while trimming also uses ffplay, which comes with the builds below
 
   * Download full build: [https://www.gyan.dev/ffmpeg/builds/](https://www.gyan.dev/ffmpeg/builds/)
   * or run in PowerShell:
@@ -117,6 +120,7 @@ and Escape goes back to the "all or pick specific ones" question.
   ```bash
   python main.py clip.mp4 --size 25
   python main.py clip.mp4 --size 10 --start 0:15 --end 0:45 --saturation 130
+  python main.py clip.mp4 --size 10 --resolution 720p --sound mute
   python main.py photos/ --kind image --size 500KB --format webp --jobs 4
   python main.py clip.mp4 --preset "Balanced"
   python main.py clip.mp4 --last
@@ -133,6 +137,7 @@ Results are sorted by what was done to the file, inside one `output` folder next
 | --- | --- |
 | `compressed` | Files compressed to a target size |
 | `converted` | Files converted without re-encoding |
+| `trimmed` | Parts saved with **Just save it** |
 | `youtube` | YouTube downloads saved as they are |
 | `youtube_compressed` | YouTube downloads that were compressed |
 | `avchd_converted` | Handycam clips converted without re-encoding |
@@ -147,12 +152,30 @@ When the input is a folder or a YouTube playlist, the results go into a subfolde
 2. Pick the settings:
    * **Same as last time**: what you used last for this kind of file
    * **A preset**: Quick share, Balanced, High quality, Space saver and so on, or one you saved yourself
-   * **Choose the settings myself**: target size, format, compression level, encoder (CPU or GPU), 2-pass, frame rate and saturation. Your last answers are already selected
+   * **Choose the settings myself**: target size, format, compression level, encoder (CPU or GPU), 2-pass, resolution, frame rate, saturation and sound. Your last answers are already selected
 3. For a bulk job: how many files to process at once (see [Parallel processing](#parallel-processing))
 
 A custom size can be `1.5`, `500 KB` or `25 MB`. A number without a unit is MiB.
 
-**Trimming.** For a single video or audio file, choose **Trim it first** in the settings menu and type where to start and end, like `0:15` and `1:02.5`. A shorter clip gets more quality in the same size.
+**Trimming.** For a single video or audio file, choose **Trim it first**, either right after dragging it in or later in the settings menu. Then pick what to do with the part: compress it, where a shorter clip gets more quality in the same size, or just save it. Saving encodes video again in very high quality (H.264 MP4) so that it starts on exactly the frame you picked, and the file can come out larger than the original. Sound files are saved without re-encoding. You get a timeline with the picture at the cursor, and all the keys are listed below it:
+
+| Key | What it does |
+| --- | --- |
+| `←` `→` | Move 1 second, or 10 with Shift |
+| `,` `.` | Move one frame |
+| `0`-`9` | Type a time to go to, like `1:02.5`, then Enter |
+| `I` / `O` | Start here / end here |
+| `P` | Play the part you're keeping, with sound, in a small window. It repeats until you press `P` again |
+| `[` / `]` | Play only its first or last 2 seconds |
+| Enter / Esc | Done / back without changes |
+
+While you move, the picture is a rougher preview, and it turns sharp when you stop. This doesn't affect the saved video. In the player window, Space pauses and `Q` closes it. The picture in the terminal is sharp in Windows Terminal 1.22 or newer and in other terminals that support sixel. Elsewhere it's made of colored blocks. For a YouTube link you type the start and end instead, because the video isn't downloaded yet.
+
+**Resolution.** *Automatic* shrinks the picture only as far as the target size needs. If you pick 720p, you get 720p at any target size, so with a small target it may look blocky, and you're told when that is likely. The number is the short side, so upright phone videos work the same way. A video is never made larger than it was.
+
+**Sound.** *Even out the volume* makes quiet parts louder and loud parts softer, and brings the whole file to a normal loudness. *Mute* leaves the sound out, so the picture gets that space. If only the sound has to change and the file already fits, the picture is copied without re-encoding.
+
+**Transparent images.** JPEG can't be transparent, so with PNG/JPEG a transparent image stays a PNG and is made smaller (fewer pixels) until it fits. WebP and AVIF usually fit it at full size.
 
 **Files that already fit.** In a bulk job, a file that is already under the target and in the chosen format is skipped and stays where it is. For a single file you're asked first. If only the container is different (for example an MKV with H.264 and AAC going to MP4), it is copied into the new one without re-encoding. When a video has to be re-encoded anyway, for example to change the saturation, it aims for the original size at most.
 
@@ -248,32 +271,6 @@ Notes:
 * The date rolls over correctly when a clip crosses midnight.
 * The output file keeps the recording's file date.
 
-## Demos
-
-**Compress a video or a folder of videos**
-
-![Compress](docs/images/compress.png)
-
-**Convert without re-encoding**
-
-![Convert](docs/images/convert.png)
-
-**YouTube download**
-
-![YouTube download](docs/images/youtube.png)
-
-**Playlist: pick specific videos**
-
-![Playlist pick](docs/images/playlist_pick.png)
-
-**AVCHD: lossless convert/burn in the recording date**
-
-![AVCHD](docs/images/avchd.png)
-
-**Bulk progress**
-
-![Bulk progress](docs/images/bulk_progress.png)
-
 ## Notes
 
 * CPU encoding gives the most accurate file size
@@ -286,6 +283,7 @@ Notes:
 * Very short or already small files may not match the exact target size
 * Targets too small for the video's length are rejected, and if the size can't be reached you get a warning
 * Audio-only files ignore saturation
+* Transparency in an AVIF you drag in is only read by FFmpeg 8 or newer
 * YouTube changes often. If downloads fail, update yt-dlp: `pip install -U "yt-dlp[default]"`
 * Live streams are not supported
 * Only YouTube links are recognized (youtube.com, music.youtube.com, youtu.be)
@@ -299,7 +297,8 @@ Feel free to make improvements. I left some notes inside the source code, so hav
 | `app.py` | One job from start to finish: input, options, processing, what's next |
 | `cli.py` | Command line options |
 | `compress.py` | Fitting video, audio and images into a size |
-| `options.py` | The settings menu, presets, trimming |
+| `options.py` | The settings menu, presets |
+| `trim.py` | The trim screen: timeline, pictures, playing |
 | `convert.py` | Convert without re-encoding, and verification |
 | `avchd.py` | Handycam recording dates and the burn-in |
 | `youtube.py` | Links and downloads |

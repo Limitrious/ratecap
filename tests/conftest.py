@@ -7,7 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ratecap import app, common, media             # noqa: E402
+from ratecap import app, common, media, options    # noqa: E402
 from ratecap.compress import format_named                   # noqa: E402
 
 
@@ -37,13 +37,19 @@ def clips(tmp_path_factory):
     ff("-i", d / "song.wav", "-b:a", "192k", d / "song.mp3")
     ff(*VIDEO, "testsrc2=s=1600x1200,noise=alls=60", "-frames:v", "1", d / "photo.png")
     ff(*VIDEO, "testsrc2=s=320x240", "-frames:v", "1", d / "tiny.jpg")
+    ff(*VIDEO, "testsrc2=s=1200x900,noise=alls=40,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)'"
+       ":a='255*lt(hypot(X-600,Y-450),350)'", "-frames:v", "1", d / "cutout.png")
+    ff("-i", d / "photo.png", "-pix_fmt", "rgba", d / "solid.png")
+    ff(*VIDEO, "sine=f=300:d=24:r=44100,volume='if(between(t,8,16),7,0.6)':eval=frame", "-ac", "2", d / "uneven.wav")
+    ff("-i", d / "small.mp4", "-i", d / "uneven.wav", "-c:v", "copy", "-c:a", "aac", "-shortest", d / "uneven.mp4")
     (d / "broken.mp4").write_bytes((d / "big.mp4").read_bytes()[:20_000])
     return d
 
 
 @pytest.fixture(autouse=True)
 def own_config(tmp_path, monkeypatch):
-    """Never touch the real config.json."""
+    """Never touch the real config.json, and never open the trim screen in the terminal the tests run in."""
+    monkeypatch.setattr(options, "screen_works", lambda: False)
     monkeypatch.setattr(common, "CONFIG_FILE", tmp_path / "config.json")
     monkeypatch.setattr(common, "LEGACY_CONFIG_FILE", tmp_path / "old.json")
     return tmp_path / "config.json"
@@ -69,7 +75,7 @@ def probe():
 def make_opts():
     def make(target, fmt="MP4", **more):
         return {"target": target, "fmt": format_named(fmt), "level": "fastest", "encoder": "cpu", "two_pass": False,
-                "fps": "original", "saturation": 100.0, **more}
+                "resolution": "auto", "fps": "original", "saturation": 100.0, "sound": "keep", **more}
     return make
 
 

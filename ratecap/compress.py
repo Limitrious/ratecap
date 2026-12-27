@@ -14,7 +14,8 @@ from .avchd import video_graph_args
 from .common import FFmpegError, _float, _int, fmt_size, unique_path
 from .ffmpeg import NULL_DEVICE, has_filter, run_ffmpeg
 from .media import (
-    audio_stream, detect_type, get_duration, get_fps, is_hdr, is_interlaced, range_bytes, sar_factor, video_stream,
+    alpha_plane, audio_stream, detect_type, get_duration, get_fps, is_hdr, is_interlaced, range_bytes, sar_factor,
+    video_stream,
 )
 from .progress import UI
 
@@ -64,6 +65,11 @@ AUDIO_CODECS = {
 # most kbps for a video's (stereo) soundtrack, more is not audible
 SOUNDTRACK_MAX = {"aac": 256, "libopus": 192}
 
+SOUND_MODES = ["keep", "even", "mute"]
+# "even": first lift quiet parts and lower loud ones, then bring the whole to the loudness video sites use. loudnorm alone
+# leaves quiet stretches quiet for many seconds after a loud one.
+EVEN_FILTERS = "dynaudnorm=f=300:g=15:m=12,loudnorm=I=-14:TP=-1.5:LRA=7"
+
 # what a file has to contain already to count as "in this format": (extensions, video codecs, audio codecs)
 SAME_FORMAT = {
     "MP4":      ({".mp4", ".m4v"}, {"h264"}, {"aac"}),
@@ -103,8 +109,8 @@ def min_bpp(family: str) -> float:
 
 def already_fits(path: Path, info: dict, o: dict, burn: dict | None = None, trim: tuple | None = None) -> str | None:
     """Whether a file is under the target with nothing else to change about it.
-    "keep": it can stay exactly as it is. "rewrap": only the container differs, so the streams can be copied into the
-    chosen format without re-encoding. None: it has to be encoded."""
+    "keep": it can stay exactly as it is. "rewrap": only the container or the sound has to change, so the picture can be
+    copied without re-encoding. None: it has to be encoded."""
     fmt = o["fmt"]
     if burn or trim or path.stat().st_size > o["target"] or detect_type(info) != fmt["kind"]:
         return None
@@ -114,11 +120,16 @@ def already_fits(path: Path, info: dict, o: dict, burn: dict | None = None, trim
     v, a = video_stream(info), audio_stream(info)
     if fmt["kind"] != "audio" and (v is None or v.get("codec_name") not in vcodecs):
         return None
-    if fmt["kind"] != "image" and a is not None and a.get("codec_name") not in acodecs:
+    new_sound = a is not None and (o["sound"] == "even" or o["sound"] == "mute" and fmt["kind"] == "video")
+    if new_sound and fmt["kind"] == "audio":
+        return None
+    if fmt["kind"] != "image" and a is not None and not new_sound and a.get("codec_name") not in acodecs:
         return None
     if fmt["kind"] == "video" and isinstance(o["fps"], Fraction) and o["fps"] < get_fps(v) * Fraction(99, 100):
         return None
-    if path.suffix.lower() in exts:
+    if fmt["kind"] == "video" and (fixed_scale(o["resolution"], _int(v.get("width"), 0), _int(v.get("height"), 0)) or 1) < 1:
+        return None
+    if path.suffix.lower() in exts and not (new_sound and fmt["kind"] == "video"):
         return "keep"
     if fmt["kind"] == "video" and v.get("pix_fmt") == "yuv420p" and not is_hdr(v) and not is_interlaced(path, v):
         return "rewrap"
@@ -126,22 +137,28 @@ def already_fits(path: Path, info: dict, o: dict, burn: dict | None = None, trim
 
 
 def rewrap(inp: Path, dst_dir: Path, stem: str, o: dict, info: dict, ui: UI) -> Path | None:
-    """Copy the streams into the chosen container. None if that didn't work out or came out over the target."""
-    ext = o["fmt"]["ext"]
+    """Copy the picture into the chosen container, and the sound too unless it has to change. None if that didn't work out
+    or came out over the target."""
+    ext, a = o["fmt"]["ext"], audio_stream(info)
+    sound, note = ["-map", "0:a:0?", "-c:a", "copy"], "already fits, not re-encoded"
+    if a is not None and o["sound"] != "keep":
+        note = "already fits, picture not re-encoded"
+        sound = [] if o["sound"] == "mute" else ["-map", "0:a:0", *soundtrack_args(o, a, soundtrack_kbps(
+            a, VIDEO_CODECS[o["fmt"]["name"]][1], 1e9))]
     extra = ["-movflags", "+faststart"] if ext == ".mp4" else []
     if o["fmt"]["name"] == "HEVC MP4":
         extra += ["-tag:v", "hvc1"]
     with tempfile.TemporaryDirectory(dir=dst_dir, prefix=".tmp_compress_") as td:
         out = Path(td) / f"out{ext}"
-        ui.stage("Already fits · copying without re-encoding")
+        ui.stage("Already fits · copying the picture without re-encoding")
         try:
-            run_ffmpeg(["-i", str(inp), "-map", "0:v:0", "-map", "0:a:0?", "-dn", "-c", "copy", *extra, out],
+            run_ffmpeg(["-i", str(inp), "-map", "0:v:0", "-dn", "-c:v", "copy", *sound, *extra, out],
                        ui, get_duration(info))
         except FFmpegError:
             return None
         if out.stat().st_size > o["target"]:
             return None
-        ui.tag("already fits, not re-encoded")
+        ui.tag(note)
         dst = unique_path(dst_dir, stem, ext)
         os.replace(out, dst)
         return dst
@@ -149,12 +166,22 @@ def rewrap(inp: Path, dst_dir: Path, stem: str, o: dict, info: dict, ui: UI) -> 
 
 def input_args(inp: Path, trim: tuple | None) -> list:
     """The input file, or only the (start, length) part of it."""
-    return [*(["-ss", f"{trim[0]:.3f}", "-t", f"{trim[1]:.3f}"] if trim else []), "-i", str(inp)]
+    return [*(["-ss", f"{trim[0]:.6f}", "-t", f"{trim[1]:.6f}"] if trim else []), "-i", str(inp)]
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # VIDEO
 # ──────────────────────────────────────────────────────────────────────────────
+
+def fixed_scale(resolution, w: int, h: int) -> float | None:
+    """Resize factor for a chosen resolution, None when ratecap decides. 720 means 720p: the short side, so it is the same
+    for upright phone videos. Never above 1."""
+    if resolution == "auto":
+        return None
+    if resolution == "original" or min(w, h) <= resolution:
+        return 1.0
+    return (resolution + 0.01) / min(w, h)      # a hair more, because the sizes are rounded down to even numbers
+
 
 def pick_fps(src: Fraction, mode, video_kbps: float, w: int, h: int, family: str) -> tuple:
     """Output frame rate for the chosen mode, plus a short note (may be empty)."""
@@ -241,12 +268,31 @@ def soundtrack_kbps(a: dict | None, codec: str, budget_kbps: float) -> int:
     return min(kbps, max(128, int(src / 1000))) if src else kbps
 
 
+def soundtrack_args(o: dict, a: dict | None, kbps: int) -> list:
+    """Encoder and filter arguments for a video's audio."""
+    if a is None:
+        return []
+    return [*sound_filter_args(o, a), "-c:a", VIDEO_CODECS[o["fmt"]["name"]][1], "-b:a", f"{kbps}k",
+            "-ac", str(min(2, _int(a.get("channels"), 2) or 2))]
+
+
+def sound_filter_args(o: dict, a: dict, last: str = "") -> list:
+    """-af for evening out the volume, followed by the `last` filter if there is one."""
+    filters = [last] if last else []
+    if o["sound"] == "even":
+        rate = min(48000, _int(a.get("sample_rate"), 48000) or 48000)       # loudnorm puts out 192 kHz
+        filters = [EVEN_FILTERS, f"aresample={rate}", *filters]
+    return ["-af", ",".join(filters)] if filters else []
+
+
 def compress_video(inp: Path, dst_dir: Path, stem: str, o: dict, info: dict, ui: UI, burn: dict | None = None,
                    threads: int | None = None, trim: tuple | None = None) -> Path:
     fmt, level, target = o["fmt"], o["level"], o["target"]
     v, a = video_stream(info), audio_stream(info)
     if v is None:
         raise RuntimeError("No video stream in this file")
+    if o["sound"] == "mute":
+        a = None
     duration = trim[1] if trim else get_duration(info)
 
     # ── codec ──
@@ -274,11 +320,19 @@ def compress_video(inp: Path, dst_dir: Path, stem: str, o: dict, info: dict, ui:
             w = max(2, round(w * f / 2) * 2)
             sar_filter = f"scale={w}:{h},setsar=1"
     src_fps = get_fps(v)
-    out_fps, fps_note = pick_fps(src_fps, o["fps"], video_kbps, w, h, family)
+    fixed = fixed_scale(o["resolution"], w, h)
+    out_fps, fps_note = pick_fps(src_fps, o["fps"], video_kbps, w * (fixed or 1), h * (fixed or 1), family)
     if fps_note:
         ui.tag(fps_note)
     factor = math.sqrt(video_kbps * 1000 / (w * h * min(float(out_fps), 120.0) * min_bpp(family)))
     factor = min(1.0, max(factor, min(1.0, 240 / min(w, h))))     # never below 240p short side, never upscale
+    if fixed is not None:
+        if factor < fixed * 0.5:
+            ui.note(f"[yellow]  {ui.name}: {round(min(w, h) * fixed)}p is a lot for {fmt_size(target)}, it may look blocky "
+                    f"(automatic would pick about {round(min(w, h) * factor)}p)[/yellow]")
+        if isinstance(o["resolution"], int) and o["resolution"] > min(w, h):
+            ui.tag(f"kept {min(w, h)}p (source is smaller)")
+        factor = fixed
     new_w, new_h = max(2, int(w * factor) // 2 * 2), max(2, int(h * factor) // 2 * 2)
 
     # ── never make a file bigger than it was: a small source lowers the bitrate (not the resolution) ──
@@ -314,10 +368,9 @@ def compress_video(inp: Path, dst_dir: Path, stem: str, o: dict, info: dict, ui:
     # the frame rate mode must be the same in both passes: left alone, pass 1 (null output) and pass 2 (MP4) pick
     # different ones, and a single extra frame makes x264 fail or ffmpeg freeze (seen with MKV files)
     # the date is burned in at full resolution, then scaled together with the picture
-    src = [*input_args(inp, trim), *video_graph_args(pre, burn, post, w, h), "-map", "0:a:0?", "-dn", *color,
+    src = [*input_args(inp, trim), *video_graph_args(pre, burn, post, w, h), *(["-map", "0:a:0"] if a else []), "-dn", *color,
            "-fps_mode", "cfr" if fmt["ext"] == ".mp4" else "vfr"]
-    channels = min(2, _int(a.get("channels"), 2) or 2) if a else 0
-    audio_args = ["-c:a", acodec, "-b:a", f"{audio_kbps}k", "-ac", str(channels)] if a else []
+    audio_args = soundtrack_args(o, a, audio_kbps)
     mux_args = ["-movflags", "+faststart"] if fmt["ext"] == ".mp4" else []
     if fmt["name"] == "HEVC MP4":
         mux_args += ["-tag:v", "hvc1"]      # Apple players only open HEVC with this tag
@@ -430,7 +483,7 @@ def compress_audio(inp: Path, dst_dir: Path, stem: str, o: dict, info: dict, ui:
 
     mux = ["-movflags", "+faststart"] if fmt["ext"] == ".m4a" else []
     # libopus refuses the 5.1(side) layout that AC-3 uses, so let ffmpeg rename it to a layout it knows
-    af = ["-af", "aformat=channel_layouts=mono|stereo|3.0|quad|5.0|5.1|6.1|7.1"] if codec == "libopus" else []
+    af = sound_filter_args(o, a, "aformat=channel_layouts=mono|stereo|3.0|quad|5.0|5.1|6.1|7.1" if codec == "libopus" else "")
     with tempfile.TemporaryDirectory(dir=dst_dir, prefix=".tmp_compress_") as td:
         out_try = Path(td) / f"out{fmt['ext']}"
         for attempt in range(1, 4):
@@ -462,6 +515,7 @@ def compress_image(inp: Path, dst_dir: Path, stem: str, o: dict, info: dict, ui:
     v = video_stream(info)
     w, h = _int(v.get("width"), 1920), _int(v.get("height"), 1080)
     name = fmt["name"]
+    alpha = alpha_plane(inp, info)          # None for a picture without see-through parts
 
     # codec settings: qualities are ordered BEST → WORST
     if name == "WebP":
@@ -477,6 +531,9 @@ def compress_image(inp: Path, dst_dir: Path, stem: str, o: dict, info: dict, ui:
 
     def encode(scale: float, codec_args: list, out: Path) -> int:
         nw, nh = max(2, int(w * scale) // 2 * 2), max(2, int(h * scale) // 2 * 2)
+        if alpha:
+            run_ffmpeg(["-i", str(inp), *alpha_args(scale if (nw, nh) != (w, h) else 1.0, codec_args), out])
+            return out.stat().st_size
         vf = []
         if (nw, nh) != (w, h):
             vf.append(scale_filter(scale))
@@ -485,6 +542,23 @@ def compress_image(inp: Path, dst_dir: Path, stem: str, o: dict, info: dict, ui:
         run_ffmpeg(["-i", str(inp), "-map", "0:v:0", "-frames:v", "1",
                     *(["-vf", ",".join(vf)] if vf else []), *codec_args, out])
         return out.stat().st_size
+
+    def alpha_args(scale: float, codec_args: list) -> list:
+        """The same for a transparent picture. eq can't handle transparency, hue does the same to the colors. Resizing goes
+        through premultiplied colors, or the invisible color of see-through pixels would show up as a dark edge."""
+        chain = ["[0:v:0][0:v:1]alphamerge"] if alpha == "separate" else []
+        if saturation != 100:
+            chain += ["format=yuva444p", f"hue=s={saturation / 100:.2f}"]
+        if scale != 1.0:
+            chain += ["format=gbrap", "premultiply=inplace=1", scale_filter(scale), "unpremultiply=inplace=1"]
+        if chain:
+            chain.append("format=rgba")
+        graph = ",".join(chain) or "null"
+        if name != "AVIF":
+            return ["-filter_complex", f"{graph}[out]", "-map", "[out]", "-frames:v", "1", *codec_args]
+        return ["-filter_complex", f"{graph},split[color][full];[full]alphaextract,"
+                "setparams=range=pc:colorspace=bt709[alpha]", "-map", "[color]",
+                "-map", "[alpha]", "-frames:v", "1", *codec_args, "-pix_fmt:v:1", "gray"]     # AVIF keeps it as a second picture
 
     with tempfile.TemporaryDirectory(dir=dst_dir, prefix=".tmp_compress_") as td:
         td = Path(td)
@@ -498,8 +572,31 @@ def compress_image(inp: Path, dst_dir: Path, stem: str, o: dict, info: dict, ui:
         if name == "PNG/JPEG":                      # lossless first - keep it if it already fits
             ui.stage("Trying lossless PNG")
             png = td / "try.png"
-            if encode(1.0, ["-c:v", "png"], png) <= target_bytes:
+            size = encode(1.0, ["-c:v", "png"], png)
+            if size <= (target if alpha else target_bytes):
                 return finish(png, ".png")
+            if alpha:                               # JPEG can't be transparent, so make the PNG smaller instead
+                fits, too_big, scale = None, 1.0, 1.0       # the largest scale that fits, the smallest that doesn't
+                for _ in range(8):
+                    scale *= math.sqrt(target / size) * 0.98
+                    if not (fits[0] if fits else 0) < scale < too_big:      # sizes don't follow the scale exactly
+                        scale = ((fits[0] if fits else 0) + too_big) / 2
+                    if min(w, h) * scale < 2:
+                        break
+                    n += 1
+                    ui.stage(f"Transparent PNG · scale {scale:.0%}")
+                    size = encode(scale, ["-c:v", "png"], td / f"try{n}.png")
+                    if size > target:
+                        too_big = scale
+                        continue
+                    fits = scale, td / f"try{n}.png"
+                    if size >= target * 0.9:
+                        break
+                if fits is None:
+                    raise RuntimeError(f"Could not get the image under {fmt_size(target)}")
+                ui.note(f"[yellow]  {ui.name}: resized to {fits[0]:.0%} to fit {fmt_size(target)} and stay transparent. "
+                        "WebP or AVIF would keep it larger[/yellow]")
+                return finish(fits[1], ".png")
 
         scale = 1.0
         for round_ in range(1, 8):
@@ -528,6 +625,38 @@ def compress_image(inp: Path, dst_dir: Path, stem: str, o: dict, info: dict, ui:
             scale *= max(0.3, min(0.9, math.sqrt(target_bytes / smallest) * 0.95))   # nothing fit → shrink
 
         raise RuntimeError(f"Could not get the image under {fmt_size(target)}")
+
+
+def save_part(path: Path, dest: Path, info: dict, ui: UI, trim: tuple) -> Path:
+    """Only the trimmed part, without a size limit. Sound is copied as it is. Video has to be encoded again to start on
+    exactly the chosen frame (a copy can only start at a keyframe), so that is done in very high quality."""
+    v, a, stem = video_stream(info), audio_stream(info), path.stem + "_trimmed"
+    part = ["-ss", f"{trim[0]:.6f}", "-t", f"{trim[1]:.6f}", "-i", str(path)]
+    if v is None:
+        ext, args = path.suffix.lower(), ["-map", "0:a:0", "-c", "copy"]
+        if ext == ".flac":
+            args[-1] = "flac"       # just as lossless, and a copy would still claim the old length
+    else:
+        ext, filters, color = ".mp4", [], []
+        if is_interlaced(path, v):
+            filters.append("bwdif=mode=send_frame:parity=auto:deint=interlaced")
+            ui.tag("deinterlaced")
+        if is_hdr(v) and has_filter("zscale") and has_filter("tonemap"):
+            filters += tonemap_filters(v)
+            color = ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
+            ui.tag("HDR to normal color")
+        filters.append("scale='trunc(iw/2)*2':'trunc(ih/2)*2'")     # H.264 needs even sizes
+        args = ["-map", "0:v:0", "-vf", ",".join(filters), "-c:v", "libx264", "-crf", "17", "-preset", "fast",
+                "-pix_fmt", "yuv420p", *color, "-movflags", "+faststart"]
+        if a is not None:
+            args += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "256k", "-ac", str(min(2, _int(a.get("channels"), 2) or 2))]
+    with tempfile.TemporaryDirectory(dir=dest, prefix=".tmp_trim_") as td:
+        out = Path(td) / f"out{ext}"
+        ui.stage("saving the part")
+        run_ffmpeg([*part, *args, "-dn", out], ui, trim[1])
+        dst = unique_path(dest, stem, ext)
+        os.replace(out, dst)
+    return dst
 
 
 def compress_one(path: Path, dest: Path, o: dict, info: dict, ui: UI, burn: dict | None = None,

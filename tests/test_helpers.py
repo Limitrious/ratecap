@@ -7,7 +7,7 @@ import pytest
 from ratecap import options
 from ratecap.app import split_paths
 from ratecap.common import MIB, fmt_size, fmt_time, load_config, parse_size, parse_time, unique_path
-from ratecap.compress import pick_fps, soundtrack_kbps, video_enc_args
+from ratecap.compress import fixed_scale, pick_fps, soundtrack_kbps, video_enc_args
 from ratecap.youtube import parse_link
 
 
@@ -61,6 +61,23 @@ def test_parse_fps():
     assert options.parse_fps("fast") is None and options.parse_fps("0") is None
 
 
+def test_parse_resolution():
+    assert [options.parse_resolution(x) for x in ("720p", "1080", "4K", "auto", "Original")] == [720, 1080, 2160, "auto", "original"]
+    assert [options.parse_resolution(x) for x in ("big", "0", "-720", "p", "", None, True)] == [None] * 7
+
+
+def test_fixed_scale():
+    for w, h, out in ((1920, 1080, (1280, 720)), (1080, 1920, (720, 1280)), (640, 360, (640, 360)), (3840, 2160, (1280, 720))):
+        f = fixed_scale(720, w, h)
+        assert (int(w * f) // 2 * 2, int(h * f) // 2 * 2) == out
+    assert fixed_scale("auto", 1920, 1080) is None and fixed_scale("original", 1920, 1080) == 1
+
+
+def test_settings_from_an_older_version_still_work():
+    o = options.saved_to_opts({"target": 10**7, "format": "MP4", "level": "fast"}, "video")
+    assert (o["resolution"], o["sound"]) == ("auto", "keep")
+
+
 def test_adaptive_fps_only_when_needed():
     assert pick_fps(Fraction(60), "auto", 20_000, 1920, 1080, "x264")[0] == 60
     assert pick_fps(Fraction(60), "auto", 1_500, 1920, 1080, "x264")[0] == 30
@@ -83,7 +100,7 @@ def test_gpu_arguments(family):
 
 
 def test_settings_survive_the_config_file(make_opts):
-    o = make_opts(500_000, fps=Fraction(30000, 1001), saturation=130.0)
+    o = make_opts(500_000, fps=Fraction(30000, 1001), saturation=130.0, resolution=720, sound="even")
     config = {}
     options.remember(config, "video", o)
     assert options.last_opts(load_config(), "video") == o
@@ -93,7 +110,9 @@ def test_settings_survive_the_config_file(make_opts):
 @pytest.mark.parametrize("bad", [
     None, 5, [], {"video": 3}, {"video": {}}, {"video": {"target": "x", "format": "MP4", "level": "fast"}},
     {"video": {"target": 1e7, "format": "MP4", "level": "fast"}}, {"video": {"target": 10**7, "format": "MP4", "level": []}},
-    {"video": {"target": 10**7, "format": ["MP4"], "level": "fast"}}, {"video": {"target": 10**7, "format": "WebP", "level": "fast"}}])
+    {"video": {"target": 10**7, "format": ["MP4"], "level": "fast"}}, {"video": {"target": 10**7, "format": "WebP", "level": "fast"}},
+    {"video": {"target": 10**7, "format": "MP4", "level": "fast", "resolution": "huge"}},
+    {"video": {"target": 10**7, "format": "MP4", "level": "fast", "sound": ["mute"]}}])
 def test_nonsense_in_the_config_file_is_ignored(own_config, bad):
     own_config.write_text(json.dumps({"last": bad, "presets": bad}), encoding="utf-8")
     config = load_config()
