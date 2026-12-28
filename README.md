@@ -271,6 +271,38 @@ Notes:
 * The date rolls over correctly when a clip crosses midnight.
 * The output file keeps the recording's file date.
 
+## Demos
+
+**Compress a video to a target size**
+
+![Compress](docs/images/compress.png)
+
+**Presets and your last settings**
+
+![Settings menu](docs/images/settings.png)
+
+**Trim on a timeline**
+
+![Trim screen](docs/images/trim.png)
+
+**Pick specific files from a folder**
+
+![Pick list](docs/images/bulk_pick.png)
+
+**Several files at once**
+
+![Bulk progress](docs/images/bulk_progress.png)
+
+**Convert without re-encoding**
+
+![Convert](docs/images/convert.png)
+
+**Handycam: burn in the recording date**
+
+![AVCHD](docs/images/avchd.png)
+
+The clips in these pictures are made from [Big Buck Bunny](https://peach.blender.org), (c) Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+
 ## Notes
 
 * CPU encoding gives the most accurate file size
