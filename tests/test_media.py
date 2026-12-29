@@ -218,3 +218,11 @@ def test_even_volume_in_a_video(clips, run, probe, make_opts, two_pass):
     (out,), _ = run([clips / "big.mp4"], opts=make_opts(400_000, two_pass=two_pass, sound="even"))
     r = probe(out)
     assert r.audio["sample_rate"] == probe(clips / "big.mp4").audio["sample_rate"] and r.size <= 400_000
+
+
+def test_next_bitrate():
+    from ratecap.compress import next_kbps
+    assert next_kbps([(2_000_000, 1000)], 1_000_000, 0) == 487                              # in proportion
+    assert next_kbps([(500_000, 1000), (1_500_000, 2000)], 1_000_000, 0) == 1475            # in between
+    # a VP9 that hardly gets smaller needs a bigger step than the 14% in proportion
+    assert next_kbps([(1_130_000, 1900), (1_090_000, 1550)], 1_000_000, 0) == 1046

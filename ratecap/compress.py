@@ -285,6 +285,28 @@ def sound_filter_args(o: dict, a: dict, last: str = "") -> list:
     return ["-af", ",".join(filters)] if filters else []
 
 
+def next_kbps(points: list, goal: int, audio_bytes: float) -> int:
+    """The bitrate to try next. points: (size, kbps) of the tries so far, the latest one last."""
+    over = sorted(p for p in points if p[0] > goal)
+    under = [p for p in points if p[0] <= goal]
+    video = lambda size: max(size - audio_bytes, 1)     # only this part follows the bitrate
+    # more careful each time it comes out too big, unless a smaller one is there already
+    aim = 0.975 if under else {0: 0.975, 1: 0.975, 2: 0.95}.get(len(over), 0.90)
+    want = max(goal * aim - audio_bytes, 1)
+    if under and over:
+        # one on each side: go in between, as size does not always follow the bitrate evenly
+        (lo, lo_kbps), (hi, hi_kbps) = max(under), over[0]
+        if lo_kbps < hi_kbps and video(lo) < want:
+            return int(lo_kbps + (hi_kbps - lo_kbps) * (want - video(lo)) / (video(hi) - video(lo)))
+    elif len(over) > 1 and over[0][1] < over[1][1]:
+        # too big twice: see how much the lower bitrate helped (VP9 close to its limit hardly gets smaller)
+        (a, a_kbps), (b, b_kbps) = over[:2]
+        slope = math.log(video(b) / video(a)) / math.log(b_kbps / a_kbps)
+        return int(a_kbps * max(0.5, (want / video(a)) ** (1 / min(1.0, max(0.35, slope)))))
+    size, kbps = points[-1]
+    return int(kbps * want / video(size))
+
+
 def compress_video(inp: Path, dst_dir: Path, stem: str, o: dict, info: dict, ui: UI, burn: dict | None = None,
                    threads: int | None = None, trim: tuple | None = None) -> Path:
     fmt, level, target = o["fmt"], o["level"], o["target"]
@@ -396,10 +418,13 @@ def compress_video(inp: Path, dst_dir: Path, stem: str, o: dict, info: dict, ui:
 
         stats_ready = False
         tries = []                      # (size, path)
+        points = []                     # (size, kbps), only of the current way of encoding
         kbps = video_kbps
-        max_tries = 6 if two_pass and family == "svtav1" else 4       # its 2-pass sizes are hard to predict
+        max_tries = 7 if family == "svtav1" else 4      # its sizes are hard to predict
+        attempt = 0
 
-        for attempt in range(1, max_tries + 1):
+        while True:
+            attempt += 1
             out_try = td / f"try{attempt}{fmt['ext']}"
             tag = f"Try {attempt}/{max_tries}"
 
@@ -424,26 +449,25 @@ def compress_video(inp: Path, dst_dir: Path, stem: str, o: dict, info: dict, ui:
                 encode(kbps, out_try, 0)
 
             size = out_try.stat().st_size
-            tries.append((size, out_try, kbps))
+            tries.append((size, out_try))
+            points.append((size, kbps))
             if size <= goal and (capped or size >= goal * 0.93):
                 break                                   # close enough, under the limit
-            if len(tries) > 1 and size < goal and kbps > tries[-2][2] and size < tries[-2][0] * 1.02:
+            if len(points) > 1 and size < goal and kbps > points[-2][1] and size < points[-2][0] * 1.02:
                 break                                   # more bitrate changes nothing, the picture is as good as it gets
+            if attempt == max_tries:
+                if attempt > 4 or any(t[0] <= goal for t in tries):
+                    break
+                max_tries = 6                           # nothing fits yet: two more
 
-            # proportional correction on the VIDEO part only (audio + overhead are ~fixed)
-            video_bytes = max(size - audio_bytes, 1)
-            # and more careful each time it comes out too big
-            aim = {0: 0.975, 1: 0.975, 2: 0.95}.get(sum(t[0] > goal for t in tries), 0.90)
-            new_kbps = min(int(kbps * (goal * aim - audio_bytes) / video_bytes), max_kbps)
-            # with one try on each side of the goal, go in between: size does not always follow the bitrate evenly
-            # (2-pass SVT-AV1 jumps), and correcting in proportion would bounce between too small and too big
-            under, over = [t for t in tries if t[0] <= goal], [t for t in tries if t[0] > goal]
-            if under and over:
-                lo, hi = max(under), min(over)
-                if lo[0] < goal * aim and lo[2] < hi[2]:
-                    new_kbps = int(lo[2] + (hi[2] - lo[2]) * (goal * aim - lo[0]) / (hi[0] - lo[0]))
-            if new_kbps < 30 or new_kbps == kbps or attempt == max_tries:
-                break
+            if two_pass and family == "svtav1" and attempt > 3 and not 0.75 < size / goal < 1.25:
+                # depending on its version, 2-pass SVT-AV1 jumps from far too small to far too big at some bitrate.
+                # Single pass follows the bitrate better then
+                two_pass, points, new_kbps = False, [], video_kbps
+            else:
+                new_kbps = min(next_kbps(points, goal, audio_bytes), max_kbps)
+                if new_kbps < 30 or new_kbps == kbps:
+                    break
             kbps = new_kbps
             ui.note(f"[dim]  {ui.name}: {tag}: {fmt_size(size)} ({size / goal:.0%} of "
                     f"{'the original' if capped else 'target'}), trying again at {kbps} kbps[/dim]")

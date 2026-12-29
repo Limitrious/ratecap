@@ -1,0 +1,4 @@
+target/
+/ratecap.exe
+/config.json
+/output/

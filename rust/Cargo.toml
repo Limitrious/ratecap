@@ -1,0 +1,23 @@
+[package]
+name = "ratecap"
+version = "3.0.0"
+edition = "2021"
+description = "Fit video, photos and audio into a target file size with FFmpeg"
+license = "MIT"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+ctrlc = { version = "3", features = ["termination"] }
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+unicode-width = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+lto = "thin"
+strip = true
