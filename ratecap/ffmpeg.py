@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
@@ -20,6 +21,47 @@ if TYPE_CHECKING:
     from .progress import Lane
 
 NULL_DEVICE = "NUL" if os.name == "nt" else "/dev/null"
+
+
+# ── programs that can be stopped ─────────────────────────────────────────────
+# Chocolatey puts a small launcher in PATH that starts the real ffmpeg. Killing only the launcher would leave the real one
+# running, so on Windows both go into a job, and the whole job is stopped.
+
+def start_program(cmd: list, **options) -> subprocess.Popen:
+    proc = subprocess.Popen(cmd, **options)
+    proc.job = _new_job(proc) if os.name == "nt" else None
+    return proc
+
+
+def kill_program(proc: subprocess.Popen) -> None:
+    try:
+        if not (proc.job and _kernel32().TerminateJobObject(proc.job, 1)):
+            proc.kill()
+    except OSError:
+        pass
+
+
+@functools.lru_cache(maxsize=None)
+def _kernel32():
+    import ctypes
+    from ctypes import wintypes
+    dll = ctypes.WinDLL("kernel32")
+    dll.CreateJobObjectW.argtypes, dll.CreateJobObjectW.restype = [ctypes.c_void_p, wintypes.LPCWSTR], wintypes.HANDLE
+    dll.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    dll.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    dll.CloseHandle.argtypes = [wintypes.HANDLE]
+    return dll
+
+
+def _new_job(proc: subprocess.Popen):
+    """A job with the program in it, or None. Everything the program starts from now on belongs to it too."""
+    dll = _kernel32()
+    job = dll.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    weakref.finalize(proc, dll.CloseHandle, job)
+    return job if dll.AssignProcessToJobObject(job, int(proc._handle)) else None
+
 
 def check_ffmpeg() -> None:
     if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
@@ -78,11 +120,8 @@ def kill_active() -> None:
     with _ACTIVE_LOCK:
         procs = list(_ACTIVE_PROCS)
     for p in procs:
-        try:
-            if p.poll() is None:
-                p.kill()
-        except OSError:
-            pass
+        if p.poll() is None:
+            kill_program(p)
 
 
 STALL_SECONDS = 90
@@ -93,7 +132,7 @@ def _watch(proc, err, last: list, finished: threading.Event) -> None:
     shown no sign of life for a while, so one file can't hang a whole batch."""
     while not finished.wait(5):
         if time.monotonic() - last[0] > STALL_SECONDS and os.fstat(err.fileno()).st_size:
-            proc.kill()
+            kill_program(proc)
             return
 
 
@@ -103,14 +142,14 @@ def run_ffmpeg(args: list, ui: "Lane | None" = None, duration: float | None = No
     if _CANCELLED.is_set():
         raise Cancelled("Cancelled")
     with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as err:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, cwd=cwd,
-                                text=True, encoding="utf-8", errors="replace")
+        proc = start_program(cmd, stdout=subprocess.PIPE, stderr=err, cwd=cwd,
+                             text=True, encoding="utf-8", errors="replace")
         last, finished = [time.monotonic()], threading.Event()
         with _ACTIVE_LOCK:
             _ACTIVE_PROCS.add(proc)
         try:
             if _CANCELLED.is_set():          # cancelled while this one was starting, kill_active() missed it
-                proc.kill()
+                kill_program(proc)
             threading.Thread(target=_watch, args=(proc, err, last, finished), daemon=True).start()
             for line in proc.stdout:
                 last[0] = time.monotonic()
@@ -122,7 +161,7 @@ def run_ffmpeg(args: list, ui: "Lane | None" = None, duration: float | None = No
         finally:
             finished.set()
             if proc.poll() is None:          # Ctrl+C etc. → don't leave ffmpeg running
-                proc.kill()
+                kill_program(proc)
                 proc.wait()
             with _ACTIVE_LOCK:
                 _ACTIVE_PROCS.discard(proc)

@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::io::{IsTerminal, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -22,6 +22,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::common::{file_size, fmt_duration, fmt_size, name_of, parse_time, which};
 use crate::console::{ACCENT, GOOD};
+use crate::ffmpeg::Program;
 use crate::media::{self, Info};
 use crate::types::{Error, Rate, Result, Trim};
 
@@ -314,18 +315,18 @@ enum Purpose {
 
 /// A started ffmpeg or ffplay that other threads can stop.
 struct Proc {
-    child: Mutex<Child>,
+    child: Mutex<Program>,
     killed: AtomicBool,
 }
 
 impl Proc {
-    fn new(child: Child) -> Arc<Proc> {
+    fn new(child: Program) -> Arc<Proc> {
         Arc::new(Proc { child: Mutex::new(child), killed: AtomicBool::new(false) })
     }
 
     fn kill(&self) {
         self.killed.store(true, Ordering::SeqCst);
-        let _ = lock(&self.child).kill();
+        lock(&self.child).kill();
     }
 
     /// Wait for the end, true if it went well. The lock is not held in between, so it can still be killed.
@@ -477,7 +478,7 @@ impl Source {
         if purpose == Purpose::Previews {
             std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0000_4000);     // below normal priority
         }
-        let mut child = cmd.spawn().ok()?;          // not while holding the lock, because this is what can take a second
+        let mut child = Program::start(&mut cmd).ok()?;          // not while holding the lock, because this is what can take a second
         let out = child.stdout.take()?;
         let proc = Proc::new(child);
         let mut s = lock(&self.store);
@@ -907,7 +908,7 @@ fn follow(cmd: Vec<OsString>, turn: u64, part: (f64, f64), offset: f64, state: &
     if lock(state).turn != turn {
         return;
     }
-    let mut child = Command::new("ffplay").args(cmd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().ok();
+    let mut child = Program::start(Command::new("ffplay").args(cmd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())).ok();
     let stderr = child.as_mut().and_then(|c| c.stderr.take());
     let proc = child.map(Proc::new);
     if let Some(p) = &proc {

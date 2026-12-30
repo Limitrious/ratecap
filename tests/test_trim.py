@@ -1,4 +1,5 @@
 """The trim screen: pictures, keys and playing."""
+import os
 import re
 import shutil
 import subprocess
@@ -13,6 +14,7 @@ from prompt_toolkit.output import DummyOutput
 from ratecap import media, options, trim
 from ratecap.common import MIB
 from ratecap.desktop import spot_beside
+from ratecap.ffmpeg import kill_program, start_program
 from ratecap.prompts import BACK
 
 LEFT, RIGHT, SHIFT_RIGHT, END, ENTER, ESC = "\x1b[D", "\x1b[C", "\x1b[1;2C", "\x1b[F", "\r", "\x1b"
@@ -275,3 +277,16 @@ def test_playing_repeats_only_the_part(clips, monkeypatch, name):
         player.stop()
     wait_until(lambda: seen[-1] is None)
     assert not player.playing and not player.failed
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows has launchers like that")
+def test_stopping_also_stops_what_a_launcher_started():
+    """The ffplay that Chocolatey puts in PATH is a launcher like this one."""
+    proc = start_program(["cmd", "/c", "ffmpeg", "-v", "error", "-progress", "pipe:1", "-re", "-f", "lavfi", "-i", "testsrc",
+                          "-f", "null", "-"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    assert proc.stdout.readline()                                   # ffmpeg itself is running
+    began = time.monotonic()
+    kill_program(proc)
+    proc.stdout.read()                                              # ends only when nobody holds the other end any more
+    proc.wait()
+    assert time.monotonic() - began < 10

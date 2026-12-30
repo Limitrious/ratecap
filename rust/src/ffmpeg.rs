@@ -39,12 +39,72 @@ pub fn ffmpeg_is_here() -> bool {
     which("ffmpeg").is_some() && which("ffprobe").is_some()
 }
 
+// ── programs that can be stopped ──
+
+/// A started program. Chocolatey puts a small launcher in PATH that starts the real ffmpeg. Killing only the launcher would
+/// leave the real one running, so on Windows both go into a job, and the whole job is stopped.
+pub struct Program {
+    child: Child,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl Program {
+    pub fn start(cmd: &mut Command) -> std::io::Result<Program> {
+        let child = cmd.spawn()?;
+        Ok(Program {
+            #[cfg(windows)]
+            job: job_with(&child),
+            child,
+        })
+    }
+
+    pub fn kill(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            use std::os::windows::io::AsRawHandle;
+            if unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job.as_raw_handle(), 1) } != 0 {
+                return;
+            }
+        }
+        let _ = self.child.kill();
+    }
+}
+
+impl std::ops::Deref for Program {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for Program {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+/// A job with the program in it. Everything the program starts from now on belongs to it too.
+#[cfg(windows)]
+fn job_with(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let job = OwnedHandle::from_raw_handle(job);
+        (AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) != 0).then_some(job)
+    }
+}
+
 // ── every running program, so that Ctrl+C can stop them all ──
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
-fn active() -> &'static Mutex<HashMap<u64, Arc<Mutex<Child>>>> {
-    static ACTIVE: OnceLock<Mutex<HashMap<u64, Arc<Mutex<Child>>>>> = OnceLock::new();
+fn active() -> &'static Mutex<HashMap<u64, Arc<Mutex<Program>>>> {
+    static ACTIVE: OnceLock<Mutex<HashMap<u64, Arc<Mutex<Program>>>>> = OnceLock::new();
     ACTIVE.get_or_init(Default::default)
 }
 
@@ -56,14 +116,14 @@ pub fn cancelled() -> bool {
 pub fn kill_active() {
     CANCELLED.store(true, Ordering::SeqCst);
     for child in active().lock().unwrap().values() {
-        let _ = child.lock().unwrap().kill();
+        child.lock().unwrap().kill();
     }
 }
 
 /// A started program that is stopped when this is dropped.
 struct Running {
     id: u64,
-    child: Arc<Mutex<Child>>,
+    child: Arc<Mutex<Program>>,
 }
 
 impl Running {
@@ -72,17 +132,17 @@ impl Running {
         if cancelled() {
             return Err(Error::Interrupted);
         }
-        let child = Arc::new(Mutex::new(cmd.spawn()?));
+        let child = Arc::new(Mutex::new(Program::start(cmd)?));
         let id = NEXT.fetch_add(1, Ordering::SeqCst);
         active().lock().unwrap().insert(id, child.clone());
         if cancelled() {
-            let _ = child.lock().unwrap().kill();       // cancelled while this one was starting
+            child.lock().unwrap().kill();       // cancelled while this one was starting
         }
         Ok(Running { id, child })
     }
 
     fn kill(&self) {
-        let _ = self.child.lock().unwrap().kill();
+        self.child.lock().unwrap().kill();
     }
 
     /// Wait for the end, true if it went well. Doesn't hold the lock, so it can still be killed.
@@ -135,7 +195,7 @@ pub fn capture(program: &str, args: &[OsString], timeout: Duration) -> Result<Ou
     let child = run.child.clone();
     std::thread::spawn(move || {
         if waiting.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
-            let _ = child.lock().unwrap().kill();
+            child.lock().unwrap().kill();
         }
     });
     let ok = run.wait();
@@ -261,4 +321,26 @@ pub fn has_filter(name: &str) -> bool {
         let text = out.map(|o| o.stdout).unwrap_or_default();
         text.lines().filter_map(|l| l.split_whitespace().nth(1).map(str::to_string)).collect()
     }).iter().any(|f| f == name)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// The ffplay that Chocolatey puts in PATH is a launcher like this one.
+    #[test]
+    fn stopping_also_stops_what_a_launcher_started() {
+        let endless = ["/c", "ffmpeg", "-v", "error", "-progress", "pipe:1", "-re", "-f", "lavfi", "-i", "testsrc", "-f", "null", "-"];
+        let mut program = Program::start(Command::new("cmd").args(endless).stdin(Stdio::null()).stdout(Stdio::piped())).unwrap();
+        let mut out = BufReader::new(program.stdout.take().unwrap());
+        let mut text = String::new();
+        while text.trim().is_empty() {
+            assert!(out.read_line(&mut text).unwrap() > 0);         // ffmpeg itself is running
+        }
+        let began = Instant::now();
+        program.kill();
+        out.read_to_string(&mut text).unwrap();                     // ends only when nobody holds the other end any more
+        program.wait().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(10));
+    }
 }

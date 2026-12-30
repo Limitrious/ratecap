@@ -26,7 +26,7 @@ from prompt_toolkit.styles import Style
 from . import desktop
 from .common import ACCENT, GOOD, _float, _int, fmt_duration, fmt_size, parse_time
 from .compress import tonemap_filters
-from .ffmpeg import has_filter
+from .ffmpeg import has_filter, kill_program, start_program
 from .media import get_fps, is_hdr, sar_factor, video_stream
 from .prompts import BACK
 
@@ -317,8 +317,8 @@ class Pictures:
         length = w * h + 1024 if self.cell else w * h * 3
         priority = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0) if purpose == "previews" else 0
         try:                            # not while holding the lock, because this is what can take a second
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    creationflags=priority)
+            proc = start_program(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 creationflags=priority)
         except OSError:
             return
         with self.lock:
@@ -474,10 +474,7 @@ class Pictures:
 
 def _kill(procs: list) -> None:
     for p in procs:
-        try:
-            p.kill()
-        except OSError:
-            pass
+        kill_program(p)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -521,7 +518,7 @@ class Player:
     def _run(self, cmd: list, turn: int, start: float, end: float) -> None:
         """ffplay keeps printing its position: "  12.34 A-V: 0.001 ..." """
         try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            proc = start_program(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         except OSError:
             proc = None
         with self.lock:
